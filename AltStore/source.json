@@ -25,6 +25,35 @@
       },
       "versions": [
         {
+          "version": "1.2",
+          "buildVersion": "202611270219",
+          "date": "2026-12-01T02:42:45Z",
+          "localizedDescription": "・タイムラインの再生位置バーをドラッグで動かせるようになりました\n・エディタの範囲選択を左右ハンドル付きのトリム枠にしました\n・エディタで選択した範囲を切り抜いて共有できるようになりました",
+          "downloadURL": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/manifest.json",
+          "size": 1990214,
+          "minOSVersion": "17.0",
+          "assetURLs": {
+            "10d5e4f0-b33a-332a-a49e-df04bda53c3e": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/10d5e4f0-b33a-332a-a49e-df04bda53c3e.ipa",
+            "1301002a-8302-3e37-9904-db9d35bfbdee": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/1301002a-8302-3e37-9904-db9d35bfbdee.ipa",
+            "1ada0553-2e57-3b2a-abad-2ca2ca355237": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/1ada0553-2e57-3b2a-abad-2ca2ca355237.ipa",
+            "1dd3b330-6dfa-311d-a14e-a6e096268706": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/1dd3b330-6dfa-311d-a14e-a6e096268706.ipa",
+            "354646c0-9cc9-358f-a76f-650400b7883d": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/354646c0-9cc9-358f-a76f-650400b7883d.ipa",
+            "4bc5661b-e7d2-338f-ad16-ec57f4b7a42c": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/4bc5661b-e7d2-338f-ad16-ec57f4b7a42c.ipa",
+            "4d436403-3fec-3a8d-8293-01cf777b78fa": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/4d436403-3fec-3a8d-8293-01cf777b78fa.ipa",
+            "601471a1-c6a8-3a43-98f6-094ac0418aac": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/601471a1-c6a8-3a43-98f6-094ac0418aac.ipa",
+            "813622c8-e1b1-373c-b60c-350c3d7de72e": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/813622c8-e1b1-373c-b60c-350c3d7de72e.ipa",
+            "ab605eec-11c7-3744-982e-859715a714d6": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/ab605eec-11c7-3744-982e-859715a714d6.ipa",
+            "b8b72c00-ca9c-3c9c-ba7a-3d34c58d141f": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/b8b72c00-ca9c-3c9c-ba7a-3d34c58d141f.ipa",
+            "f05fa3c8-bea0-3dbf-ae6c-f874bea62ae9": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/f05fa3c8-bea0-3dbf-ae6c-f874bea62ae9.ipa",
+            "manifest": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/manifest.json",
+            "signature": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/signature",
+            "314667db-2949-39f4-b621-428bd7c3089e": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/314667db-2949-39f4-b621-428bd7c3089e.ipa",
+            "5d2d5163-2874-3038-8352-a3379a3184e7": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/5d2d5163-2874-3038-8352-a3379a3184e7.ipa",
+            "a2d7e075-368f-38c4-a968-805314102a33": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/a2d7e075-368f-38c4-a968-805314102a33.ipa",
+            "d22ec602-af38-3316-8651-639ad7038997": "https://github.com/nakajimakotaro/voicenote/releases/download/jp.haru.VoiceNote-1.2-202611270219/d22ec602-af38-3316-8651-639ad7038997.ipa"
+          }
+        },
+        {
           "version": "1.1",
           "buildVersion": "202611212253",
           "date": "2026-11-22T23:16:28Z",
