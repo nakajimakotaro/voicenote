@@ -11,16 +11,22 @@ struct EditorView: View {
     let block: Block
     @State private var selected: UUID?
     @State private var persistence = EditPersistence.shared
-    @State private var undoSplits: [(head: UUID, tail: UUID)] = []
+    @State private var recording: Recording?
+    @State private var groupID: UUID
+    @State private var player = PlayerModel()
+    @State private var splitError: String?
     @State private var draft: Int?
     @State private var adjusting: BlockEdge?
-    @State private var revision = 0
+    init(block: Block) {
+        self.block = block
+        _recording = State(initialValue: block.recording)
+        _groupID = State(initialValue: block.editGroup ?? block.id)
+    }
 
     var body: some View {
-        if let recording = block.recording {
-            let group = block.editGroup ?? block.id
-            let siblings = BlockService.sorted(recording).filter { ($0.editGroup ?? $0.id) == group }
-            let current = siblings.first { $0.id == selected } ?? block
+        if let recording,
+           let current = recording.blocks.first(where: { $0.id == (selected ?? block.id) }) {
+            let siblings = BlockService.sorted(recording).filter { ($0.editGroup ?? $0.id) == groupID }
             let service = BlockService(context: context, transcribing: transcription.runningId == recording.id)
             VStack(spacing: 4) {
                 if siblings.count > 1 {
@@ -34,30 +40,29 @@ struct EditorView: View {
                     edgeSlider(.start, block: current, service: service)
                     edgeSlider(.end, block: current, service: service)
                 }.padding(.horizontal).disabled(!service.canEditRange)
-                if let split = undoSplits.last {
+                if let split = service.lastSplit(in: siblings) {
                     Button("分割を取り消す") {
-                        if let head = siblings.first(where: { $0.id == split.head }),
-                           let tail = siblings.first(where: { $0.id == split.tail }) {
-                            let title = head.title, memo = head.memo, status = head.status
-                            service.merge(head, tail)
-                            head.title = title
-                            head.memo = memo
-                            head.status = status
-                            service.save()
-                            selected = head.id
-                            revision += 1
+                        if service.undoSplit(head: split.head, tail: split.tail) {
+                            selected = split.head.id
+                            groupID = split.head.editGroup ?? split.head.id
+                        } else {
+                            splitError = "分割後の範囲に別のブロックがあるか、削除状態が異なります。範囲や削除状態を確認してください。"
                         }
-                        undoSplits.removeLast()
                     }.disabled(!service.canEditRange)
                 }
-                BlockEditorDetail(block: current, onSplit: { ms in
+                BlockEditorDetail(block: current, player: player, onSplit: { ms in
                     if let tail = service.split(current, at: ms) {
-                        undoSplits.append((current.id, tail.id))
                         selected = tail.id
+                        groupID = tail.editGroup ?? tail.id
                     }
                 }, canSplit: service.canEditRange)
-                .id("\(current.id)-\(revision)")
+                .id(EditorScope(id: current.id, range: current.range))
             }
+            .onDisappear { player.stop() }
+            .alert("分割を取り消せませんでした", isPresented: Binding(get: { splitError != nil },
+                                                                 set: { if !$0 { splitError = nil } })) {
+                Button("閉じる") { splitError = nil }
+            } message: { Text(splitError ?? "") }
             .alert("編集内容の保存", isPresented: Binding(get: { persistence.errorMessage != nil },
                                                        set: { if !$0 { persistence.errorMessage = nil } })) {
                 Button("閉じる") { persistence.errorMessage = nil }
@@ -75,20 +80,20 @@ struct EditorView: View {
             Text(edge == .start ? "開始" : "終了")
             Slider(value: Binding(get: { Double(shown) }, set: { draft = Int($0.rounded()); adjusting = edge }),
                    in: Double(lo)...Double(max(lo + 1, hi)), onEditingChanged: { editing in
-                if !editing, let draft {
-                    block.originalStart = block.originalStart ?? block.startMs
-                    block.originalEnd = block.originalEnd ?? block.endMs
-                    block.editGroup = block.editGroup ?? block.id
-                    service.moveEdge(block, edge, to: min(max(draft, lo), hi), commit: true)
+                if !editing, adjusting == edge, let draft {
+                    service.moveEdge(block, edge, to: min(max(draft, lo), hi))
                     self.draft = nil
                     adjusting = nil
-                    revision += 1
-                    undoSplits.removeAll()
                 }
             }).disabled(hi <= lo)
             Text(Format.duration(ms: shown)).monospacedDigit()
         }
     }
+}
+
+private struct EditorScope: Hashable {
+    let id: UUID
+    let range: TimeRange
 }
 
 private struct BlockEditorDetail: View {
@@ -104,7 +109,7 @@ private struct BlockEditorDetail: View {
             (valid.contains($0.id) || visibility(of: $0.range, cuts: block.effectiveCuts) == .hidden) }
     }
     @State private var model: EditorModel
-    @State private var player = PlayerModel()
+    let player: PlayerModel
     @State private var editingSegment: Segment?
     @State private var showingInfo = false
     @State private var showingExport = false
@@ -119,7 +124,8 @@ private struct BlockEditorDetail: View {
         case failed(String)
     }
 
-    init(block: Block, onSplit: @escaping (Int) -> Void, canSplit: Bool) {
+    init(block: Block, player: PlayerModel, onSplit: @escaping (Int) -> Void, canSplit: Bool) {
+        self.player = player
         self.onSplit = onSplit
         self.canSplit = canSplit
         self.block = block
@@ -150,17 +156,14 @@ private struct BlockEditorDetail: View {
         .onChange(of: block.title) {
             if let recording = block.recording {
                 player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName),
-                            title: BlockService.displayTitle(block), scope: block.range)
+                            title: BlockService.displayTitle(block), scope: block.range, blockID: block.id)
             }
         }
         .onChange(of: cuts) { player.setCuts($1) }
         .onChange(of: model.selection) {
             if case .failed = clipPhase { clipPhase = .idle }
         }
-        .onDisappear {
-            player.stop()
-            cancelClipShare()
-        }
+        .onDisappear { cancelClipShare() }
         .sheet(item: $editingSegment) { segment in
             let hidden = visibility(of: segment.range, cuts: cuts) == .hidden
             SegmentTextSheet(segment: segment, onPlay: hidden ? nil : { play(segment.range) }) { text in
@@ -179,7 +182,7 @@ private struct BlockEditorDetail: View {
 
     private func load(_ cuts: [TimeRange]) async {
         guard let recording = block.recording else { return }
-        player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName), title: BlockService.displayTitle(block), scope: block.range)
+        player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName), title: BlockService.displayTitle(block), scope: block.range, blockID: block.id)
         player.setCuts(cuts)
         if !block.range.contains(player.positionMs) { player.seek(to: block.startMs) }
         await model.loadPeaks(recordingId: recording.id)
@@ -274,10 +277,10 @@ private struct BlockEditorDetail: View {
                         .onTapGesture { selectSegment(segment) }
                         .listRowBackground(rowBackground(segment))
                         .swipeActions(edge: .trailing) {
-                            if vis == .hidden {
+                            if vis == .hidden, block.cuts.contains(where: { $0.range.overlaps(segment.range) }) {
                                 Button("戻す", systemImage: "arrow.uturn.backward") { removeCut(segment.range) }
                                     .tint(.blue)
-                            } else {
+                            } else if vis != .hidden {
                                 Button("カット", systemImage: "scissors") { addCut(segment.range) }
                                     .tint(.gray)
                             }
@@ -370,7 +373,7 @@ private struct BlockEditorDetail: View {
                 let ms = player.splitPosition()
                 player.pause()
                 onSplit(ms)
-            }.disabled(!canSplit || splitRange(block.range, at: player.positionMs, minLengthMs: BlockService.minLengthMs) == nil)
+            }.disabled(!canSplit || splitRange(block.range, at: player.positionMs, minLengthMs: BlockService.minSplitLengthMs) == nil)
             EditorPlayerBar(player: player, block: block.range, cuts: cuts)
             if let error = player.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
@@ -571,6 +574,7 @@ private struct EditorPlayerBar: View {
     @Bindable var player: PlayerModel
     let block: TimeRange
     let cuts: [TimeRange]
+    @GestureState private var seeking = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -580,18 +584,16 @@ private struct EditorPlayerBar: View {
                 .overlay {
                     GeometryReader { geometry in
                         Color.clear.contentShape(Rectangle())
-                            .onTapGesture { location in
-                                let fraction = min(1, max(0, location.x / max(1, geometry.size.width)))
-                                player.seekEdited(Int((Double(fraction) * Double(player.duration)).rounded()))
-                            }
-                            .gesture(DragGesture(minimumDistance: 2)
-                                .onChanged { move in
-                                    let fraction = min(1, max(0, move.location.x / max(1, geometry.size.width)))
-                                    player.seekEdited(Int(Double(fraction) * Double(player.duration)))
-                                }
+                            .gesture(DragGesture(minimumDistance: 0)
+                                .updating($seeking) { _, state, _ in state = true }
+                                .onChanged { move in seekBar(at: move.location.x, width: geometry.size.width, ended: false) }
+                                .onEnded { move in seekBar(at: move.location.x, width: geometry.size.width, ended: true) }
                             )
                             .accessibilityHidden(true)
                     }
+                }
+                .onChange(of: seeking) { wasSeeking, isSeeking in
+                    if wasSeeking && !isSeeking { player.cancelScrub() }
                 }
                 .accessibilityLabel("ブロック内の再生位置")
             HStack(spacing: 12) {
@@ -639,6 +641,11 @@ private struct EditorPlayerBar: View {
         let ms = player.positionMs
         let start = block.contains(ms) && ms < block.endMs - 100 ? ms : block.startMs
         player.play(from: start, until: block.endMs)
+    }
+
+    private func seekBar(at x: CGFloat, width: CGFloat, ended: Bool) {
+        let fraction = min(1, max(0, x / max(1, width)))
+        player.scrubEdited(to: Int((Double(fraction) * Double(player.duration)).rounded()), ended: ended)
     }
 
     private func seek(by delta: Int) {

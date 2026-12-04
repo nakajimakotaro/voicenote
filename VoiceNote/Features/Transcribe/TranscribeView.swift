@@ -37,7 +37,7 @@ struct TranscribeView: View {
                         BlockService(context: modelContext).setStatus(block, $0 ? .selected : .candidate)
                     }))
                 }
-            }.disabled(isRunning)
+            }.disabled(transcription.runningId != nil)
             controlSection(summary)
             Section("文字起こし結果") {
                 if summary.blocks.isEmpty {
@@ -102,7 +102,7 @@ struct TranscribeView: View {
                         .foregroundStyle(.secondary)
                 }
                 if summary.failedCount > 0 {
-                    if let failed = summary.blocks.flatMap(\.segments).first(where: { $0.state == .failed }) {
+                    if let failed = summary.blocks.filter { $0.block.status == .selected }.flatMap(\.segments).first(where: { $0.state == .failed }) {
                         Text(failed.failureReason ?? "文字起こしに失敗しました").foregroundStyle(.red)
                     }
                     Button("失敗した\(summary.failedCount)件を再試行", systemImage: "arrow.clockwise") {
@@ -185,7 +185,7 @@ struct TranscribeSummary {
     var usd: Double { estimateUsd(totalMs: pendingMs, pricePerMinUsd: pricePerMinUsd) }
     var totalCount: Int { blocks.map(\.segments.count).reduce(0, +) }
     var doneCount: Int { blocks.map(\.doneCount).reduce(0, +) }
-    var failedCount: Int { blocks.map(\.failedCount).reduce(0, +) }
+    var failedCount: Int { blocks.filter { $0.block.status == .selected }.map(\.failedCount).reduce(0, +) }
 }
 
 private struct BlockProgressRow: View {

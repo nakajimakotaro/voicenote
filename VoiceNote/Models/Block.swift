@@ -12,6 +12,11 @@ final class Block {
     var statusRaw: String
     var deletedFrom: String?
     var editGroup: UUID?
+    var splitUndoData: Data?
+    var splitUndo: BlockSplitUndo? {
+        get { splitUndoData.flatMap { try? JSONDecoder().decode(BlockSplitUndo.self, from: $0) } }
+        set { splitUndoData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+    }
     var originalStart: Int?
     var originalEnd: Int?
     var memo: String
@@ -40,4 +45,14 @@ final class Block {
         self.memo = memo
         self.manuallyEdited = manuallyEdited
     }
+}
+
+/// 後半ブロックに保存する分割前の境界。兄弟ブロックの編集画面を閉じても取り消せる。
+struct BlockSplitUndo: Codable {
+    let headID: UUID
+    let order: Int
+    let range: TimeRange
+    let originalStart: Int?
+    let originalEnd: Int?
+    let editGroup: UUID?
 }

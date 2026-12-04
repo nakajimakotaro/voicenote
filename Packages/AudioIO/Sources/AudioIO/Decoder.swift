@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 
 /// 音声ファイルを指定のサンプルレートのモノラルFloat32に変換しながら少しずつ読む。
 /// 全体をメモリに展開しない。1つのTaskの中だけで使う
@@ -33,6 +34,7 @@ private final class AssetPCMReader: @unchecked Sendable {
         let start = CMTime(value: CMTimeValue(startMs), timescale: 1000)
         let duration = endMs.map { CMTime(value: CMTimeValue($0 - startMs), timescale: 1000) } ?? .positiveInfinity
         reader.timeRange = CMTimeRange(start: start, duration: duration)
+        guard reader.canAdd(output) else { throw AudioIOError.unreadable("音声トラックの変換を準備できません") }
         reader.add(output)
         guard reader.startReading() else {
             throw AudioIOError.unreadable(reader.error?.localizedDescription ?? "startReading")
@@ -108,55 +110,110 @@ final class PCMReader: @unchecked Sendable {
         case .asset(let reader): return try await reader.read(appendingTo: &buffer)
         case .file(let reader):
             try Task.checkCancellation()
-            return try reader.read(appendingTo: &buffer)
+            return try await reader.read(appendingTo: &buffer)
         }
     }
 }
 
+/// 音声のシークやデコードで失敗した場合も、Audio File Services の OSStatus をアプリのエラーに変換する。
+/// AVAudioFile.framePosition は同じ失敗で Objective-C の例外を投げることがある。
 private final class FilePCMReader: @unchecked Sendable {
-    let file: AVAudioFile
-    let end: AVAudioFramePosition
-    let converter: AVAudioConverter
-    let output: AVAudioPCMBuffer
+    private let file: ExtAudioFileRef
+    private let end: Int64
+    private var position: Int64
+    private let converter: AVAudioConverter
+    private let input: AVAudioPCMBuffer
+    private let output: AVAudioPCMBuffer
+    private let queue = DispatchQueue(label: "AudioIO.FilePCMReader")
     private var readError: Error?
 
     init(url: URL, sampleRate: Double, startMs: Int, endMs: Int?) throws {
-        let file = try AVAudioFile(forReading: url)
-        let input = file.processingFormat
-        guard let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
-              let converter = AVAudioConverter(from: input, to: target),
+        var opened: ExtAudioFileRef?
+        try Self.check(ExtAudioFileOpenURL(url as CFURL, &opened), "ファイルを開く")
+        guard let opened else { throw AudioIOError.unreadable("音声ファイルを開けません") }
+        var keepOpen = false
+        defer { if !keepOpen { ExtAudioFileDispose(opened) } }
+
+        var source = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout.size(ofValue: source))
+        try Self.check(ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileDataFormat, &size, &source),
+                       "音声形式を取得")
+        var length: Int64 = 0
+        var lengthSize = UInt32(MemoryLayout.size(ofValue: length))
+        try Self.check(ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileLengthFrames, &lengthSize, &length),
+                       "音声の長さを取得")
+
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: source.mSampleRate,
+                                         channels: source.mChannelsPerFrame, interleaved: true),
+              let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let converter = AVAudioConverter(from: format, to: target),
+              let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192),
               let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096) else {
             throw AudioIOError.unreadable("音声をモノラルに変換できません")
         }
-        self.file = file
+        var client = format.streamDescription.pointee
+        try Self.check(ExtAudioFileSetProperty(opened, kExtAudioFileProperty_ClientDataFormat, size, &client),
+                       "PCM形式を設定")
+
+        let start = min(length, Int64((Double(max(0, startMs)) * source.mSampleRate / 1000).rounded()))
+        let end = min(length, endMs.map { Int64((Double($0) * source.mSampleRate / 1000).rounded()) } ?? length)
+        if start < end && start > 0 {
+            try Self.check(ExtAudioFileSeek(opened, start), "指定した位置に移動")
+        }
+        self.file = opened
+        self.position = start
+        self.end = end
         self.converter = converter
+        self.input = input
         self.output = output
-        file.framePosition = min(file.length, Int64((Double(startMs) * input.sampleRate / 1000).rounded()))
-        end = min(file.length, endMs.map { Int64((Double($0) * input.sampleRate / 1000).rounded()) } ?? file.length)
+        keepOpen = true
     }
 
-    func read(appendingTo samples: inout [Float]) throws -> Bool {
+    deinit { ExtAudioFileDispose(file) }
+
+    func read(appendingTo samples: inout [Float]) async throws -> Bool {
+        try Task.checkCancellation()
+        let next: (samples: [Float], more: Bool) = try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result { try self.convertNext() })
+            }
+        }
+        samples.append(contentsOf: next.samples)
+        return next.more
+    }
+
+    private func convertNext() throws -> (samples: [Float], more: Bool) {
         output.frameLength = 0
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { count, state in
-            let remaining = self.end - self.file.framePosition
-            guard remaining > 0 else { state.pointee = .endOfStream; return nil }
-            let frames = AVAudioFrameCount(min(Int64(count), remaining, 8192))
-            guard let input = AVAudioPCMBuffer(pcmFormat: self.file.processingFormat, frameCapacity: frames) else {
-                self.readError = AudioIOError.unreadable("音声バッファを作成できません")
+            let remaining = self.end - self.position
+            guard remaining > 0, self.readError == nil else {
                 state.pointee = .endOfStream
                 return nil
             }
-            do { try self.file.read(into: input, frameCount: frames) }
-            catch { self.readError = error }
-            state.pointee = input.frameLength > 0 ? .haveData : .endOfStream
-            return input.frameLength > 0 ? input : nil
+            var frames = AVAudioFrameCount(min(Int64(count), remaining, Int64(self.input.frameCapacity)))
+            self.input.frameLength = frames
+            let result = ExtAudioFileRead(self.file, &frames, self.input.mutableAudioBufferList)
+            guard result == noErr else {
+                self.readError = AudioIOError.unreadable("音声をデコード（\(result)）")
+                state.pointee = .endOfStream
+                return nil
+            }
+            self.position += Int64(frames)
+            self.input.frameLength = frames
+            state.pointee = frames > 0 ? .haveData : .endOfStream
+            return frames > 0 ? self.input : nil
         }
         if let readError { throw readError }
         if let error { throw error }
-        if let channel = output.floatChannelData?.pointee, output.frameLength > 0 {
-            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
-        }
-        return status != .endOfStream && output.frameLength > 0
+        if status == .error { throw AudioIOError.unreadable("PCM変換に失敗しました") }
+        let converted = output.floatChannelData.map {
+            Array(UnsafeBufferPointer(start: $0.pointee, count: Int(output.frameLength)))
+        } ?? []
+        return (converted, status != .endOfStream)
+    }
+
+    private static func check(_ status: OSStatus, _ operation: String) throws {
+        guard status == noErr else { throw AudioIOError.unreadable("\(operation)（\(status)）") }
     }
 }

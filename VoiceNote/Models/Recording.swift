@@ -25,10 +25,34 @@ final class Recording {
     /// ブロック一覧で選んだ分割パラメータ。nilなら設定の初期値を使う
     var blockGapMs: Int?
     var blockMinMs: Int?
-    var outsideCuts: [TimeRange]?
-    var allBlockCuts: [TimeRange]?
-    var silenceCuts: [TimeRange]?
+    var outsideCutsData: Data?
+    var allBlockCutsData: Data?
+    var silenceCutsData: Data?
     var needsSilenceChoice: Bool?
+    var silenceDeletionRequested: Bool?
+
+    var outsideCuts: [TimeRange]? {
+        get { Self.decodeRanges(outsideCutsData) }
+        set { outsideCutsData = Self.encodeRanges(newValue) }
+    }
+
+    var allBlockCuts: [TimeRange]? {
+        get { Self.decodeRanges(allBlockCutsData) }
+        set { allBlockCutsData = Self.encodeRanges(newValue) }
+    }
+
+    var silenceCuts: [TimeRange]? {
+        get { Self.decodeRanges(silenceCutsData) }
+        set { silenceCutsData = Self.encodeRanges(newValue) }
+    }
+
+    private static func decodeRanges(_ data: Data?) -> [TimeRange]? {
+        data.flatMap { try? JSONDecoder().decode([TimeRange].self, from: $0) }
+    }
+
+    private static func encodeRanges(_ ranges: [TimeRange]?) -> Data? {
+        ranges.flatMap { try? JSONEncoder().encode($0) }
+    }
 
     @Relationship(deleteRule: .cascade, inverse: \Block.recording)
     var blocks: [Block] = []

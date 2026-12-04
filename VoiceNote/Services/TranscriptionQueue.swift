@@ -10,8 +10,8 @@ import SwiftData
 @ModelActor
 actor TranscriptionQueue {
     struct Config: Sendable {
+        var blocks: [UUID]
         var allowed: Set<UUID>
-        var recordingId: UUID
         var sourceURL: URL
         var model: String
         var language: String
@@ -51,9 +51,9 @@ actor TranscriptionQueue {
         return recordings
     }
 
-    /// 採用したブロックの未完了のセグメントをすべて送る。401なら `OpenAIClient.Failure.unauthorized` を投げて全体を止める
+    /// 編集画面と同じスナップショットから送る。認証やデータ読み込みのエラーは全体を止める。
     func run(_ config: Config, events: @escaping @Sendable (Event) -> Void) async throws {
-        remainingBlocks = try pendingBlocks(config.recordingId)
+        remainingBlocks = config.blocks
         try await withThrowingTaskGroup(of: Void.self) { group in
             for _ in 0 ..< min(config.workers, remainingBlocks.count) {
                 group.addTask {
@@ -63,7 +63,7 @@ actor TranscriptionQueue {
                 }
             }
             // 1本が失敗したら残りもキャンセルする
-            try await group.waitForAll()
+            while try await group.next() != nil {}
         }
     }
 
@@ -71,21 +71,13 @@ actor TranscriptionQueue {
         remainingBlocks.isEmpty ? nil : remainingBlocks.removeFirst()
     }
 
-    private func pendingBlocks(_ recordingId: UUID) throws -> [UUID] {
-        let selected = BlockStatus.selected.rawValue
-        let descriptor = FetchDescriptor<Block>(
-            predicate: #Predicate { $0.recording?.id == recordingId && $0.statusRaw == selected },
-            sortBy: [SortDescriptor(\.startMs)]
-        )
-        let blocks = try modelContext.fetch(descriptor)
-        return blocks.filter { $0.segments.contains { $0.state == .pending } }.map(\.id)
-    }
-
     private func transcribeBlock(_ blockId: UUID, config: Config, events: @escaping @Sendable (Event) -> Void) async throws {
-        guard let block = try fetchBlock(blockId) else { return }
+        try Task.checkCancellation()
+        guard let block = try fetchBlock(blockId) else { throw CocoaError(.fileNoSuchFile) }
         let segments = block.segments.filter { config.allowed.contains($0.id) }.sorted { $0.startMs < $1.startMs }
         var previousText: String?
         for segment in segments {
+            try Task.checkCancellation()
             switch segment.state {
             case .done:
                 previousText = segment.displayText
@@ -106,6 +98,7 @@ actor TranscriptionQueue {
         defer { try? FileManager.default.removeItem(at: audio) }
         var rateLimitAttempts = 0
         while true {
+            try Task.checkCancellation()
             try await waitWhilePaused(events: events)
             segment.state = .sending
             try modelContext.save()
@@ -126,6 +119,7 @@ actor TranscriptionQueue {
                 segment.text = text
                 segment.editedText = nil
                 segment.model = config.model
+                segment.failureReason = nil
                 segment.state = .done
                 try modelContext.save()
                 return true
@@ -152,7 +146,12 @@ actor TranscriptionQueue {
             } catch {
                 segment.attempts += 1
                 let retryable: Bool
-                if case OpenAIClient.Failure.rejected = error { retryable = false } else { retryable = true }
+                switch error {
+                case OpenAIClient.Failure.rejected, OpenAIClient.Failure.insufficientQuota, is AudioIOError:
+                    retryable = false
+                default:
+                    retryable = true
+                }
                 guard retryable, segment.attempts < Self.maxAttempts else {
                     segment.failureReason = error.localizedDescription
                     segment.state = .failed

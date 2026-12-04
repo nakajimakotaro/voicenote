@@ -63,8 +63,8 @@ final class TranscriptionService {
         guard !targets.isEmpty else { return }
         let id = recording.id
         let gapLists = targets.map(\.1)
-        let segmentRanges = try await Task.detached {
-            let regions = try readRegions(from: FileLayout.regions(id))
+        let segmentRanges = await Task.detached {
+            let regions = (try? readRegions(from: FileLayout.regions(id))) ?? []
             let peaks = try? PeakFile(url: FileLayout.peaks50(id))
             return gapLists.map { gaps in
                 gaps.flatMap { gap in
@@ -123,12 +123,22 @@ final class TranscriptionService {
             runningId = nil
             return
         }
-        let settings = AppSettings.current(in: context)
         let id = recording.id
-        let allowed = Set(recording.blocks.filter { $0.status == .selected }.flatMap { $0.validSegments($0.segments) }.map(\.id))
+        let targets = BlockService.sorted(recording).filter { $0.status == .selected && $0.deletedFrom == nil }.map {
+            ($0.id, $0.validSegments($0.segments))
+        }
+        let pending = targets.filter { _, segments in
+            segments.contains { $0.state == .pending || $0.state == .sending }
+        }
+        guard !pending.isEmpty else {
+            runningId = nil
+            stops[id] = .error("送信できる未処理の音声がありません。対象ブロックと削除範囲を確認してください")
+            return
+        }
+        let settings = AppSettings.current(in: context)
         let config = TranscriptionQueue.Config(
-            allowed: allowed,
-            recordingId: id,
+            blocks: pending.map(\.0),
+            allowed: Set(pending.flatMap(\.1).map(\.id)),
             sourceURL: FileLayout.source(id, fileName: recording.sourceFileName),
             model: AppSettings.transcriptionModel,
             language: settings.language,
@@ -141,7 +151,10 @@ final class TranscriptionService {
         let worker = Task.detached { () async -> Stop? in
             do {
                 try await TranscriptionQueue(modelContainer: container).run(config) { event in
-                    Task { @MainActor [weak self] in self?.handle(event) }
+                    Task { @MainActor [weak self] in
+                        guard self?.runningId == id else { return }
+                        self?.handle(event)
+                    }
                 }
                 return nil
             } catch is CancellationError {
@@ -166,7 +179,7 @@ final class TranscriptionService {
     /// 設定画面から戻ったときに呼ぶ。キーが保存されていれば、キーが理由で止まった表示を消す
     func clearKeyStops() {
         guard let key = try? keychain.read(), !key.isEmpty else { return }
-        stops = stops.filter { $0.value != .missingKey && $0.value != .unauthorized }
+        stops = stops.filter { $0.value != .missingKey }
     }
 
     /// 止める。送信中のセグメントは未送信に戻る
@@ -178,10 +191,12 @@ final class TranscriptionService {
 
     /// 失敗したセグメントを未送信に戻して、もう一度実行する
     func retryFailed(_ recording: Recording) async {
-        for block in recording.blocks {
-            for segment in block.segments where segment.state == .failed {
+        guard runningId == nil else { return }
+        for block in recording.blocks where block.status == .selected && block.deletedFrom == nil {
+            for segment in block.validSegments(block.segments) where segment.state == .failed {
                 segment.state = .pending
                 segment.attempts = 0
+                segment.failureReason = nil
             }
         }
         do { try context.save() } catch {

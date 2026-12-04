@@ -4,11 +4,12 @@ import SwiftData
 
 /// ブロックの作成と編集。判断はDomainの関数に任せ、ここはSwiftDataとの変換と保存だけを行う。
 /// 手で操作したブロックは `manuallyEdited` にして、分割パラメータを変えても作り直さない。
-/// 文字起こしを始めたブロックの範囲を変えたら、範囲に収まらないセグメントを消す。空いた部分は次の文字起こしで埋める
+/// 範囲外になったセグメントは表示・出力から外し、空いた部分は次の文字起こしで埋める。
 @MainActor
 struct BlockService {
     /// 分割や境界の調整で、これより短いブロックは作らない
     static let minLengthMs = 1_000
+    static let minSplitLengthMs = 1
 
     let context: ModelContext
     /// この録音を文字起こし中。送信と同時にセグメントを消さないように、範囲を変えない
@@ -27,7 +28,7 @@ struct BlockService {
     }
 
     /// 文字起こしを始めたブロックの範囲を変えるときの注意書き
-    static let transcriptNote = "範囲を変えると、はみ出す文字起こしは消えます。空いた部分は次の文字起こしで送ります"
+    static let transcriptNote = "変更後の範囲に収まらない文字起こしは非表示になります。空いた部分は次の実行で送信します"
 
     /// 範囲を変えられるか。文字起こしの実行中は変えない
     var canEditRange: Bool { !transcribing }
@@ -35,7 +36,7 @@ struct BlockService {
     /// 作り直しても残すブロック。`keepManual` がfalseでも、文字起こしを始めたものは残す
     static func fixedDrafts(_ recording: Recording, keepManual: Bool = true) -> [BlockDraft] {
         recording.blocks
-            .filter { (keepManual && $0.manuallyEdited) || !$0.segments.isEmpty }
+            .filter { (keepManual && $0.manuallyEdited) || !$0.segments.isEmpty || !$0.title.isEmpty || $0.deletedFrom != nil }
             .map { BlockDraft(range: $0.range, status: $0.status, manuallyEdited: true) }
     }
 
@@ -48,7 +49,13 @@ struct BlockService {
     func ensureBlocks(_ recording: Recording, regions: [TimeRange]) {
         guard recording.blocks.isEmpty else { return }
         let p = Self.params(recording, settings: AppSettings.current(in: context))
-        regenerate(recording, regions: regions, gapMs: p.gapMs, minBlockMs: p.minBlockMs)
+        let initialRegions = regions.isEmpty ? [recording.fullRange] : regions
+        regenerate(recording, regions: initialRegions, gapMs: p.gapMs, minBlockMs: p.minBlockMs)
+        if !recording.blocks.contains(where: { $0.status == .selected }),
+           let longest = recording.blocks.max(by: { $0.range.durationMs < $1.range.durationMs }) {
+            longest.status = .selected
+            save()
+        }
     }
 
     /// 分割パラメータでブロックを作り直す。手で操作したブロックは `keepManual` なら残す
@@ -103,28 +110,38 @@ struct BlockService {
     /// 隣り合う2つを1つにする。あいだの無音も含める。`first` を残して `second` を消す。
     /// セグメントとカットは残すほうに移す
     func merge(_ first: Block, _ second: Block) {
-        guard canEditRange else { return }
+        guard canEditRange, first.deletedFrom == nil, second.deletedFrom == nil, first.id != second.id else { return }
         let (a, b) = first.startMs <= second.startMs ? (first, second) : (second, first)
         a.endMs = max(a.endMs, b.endMs)
         a.startMs = min(a.startMs, b.startMs)
         if a.status != .selected { a.status = b.status == .selected ? .selected : .candidate }
         a.title = [a.title, b.title].filter { !$0.isEmpty }.joined(separator: " / ")
+        if a.originalStart != nil || b.originalStart != nil {
+            a.originalStart = min(a.originalStart ?? a.startMs, b.originalStart ?? b.startMs)
+            a.originalEnd = max(a.originalEnd ?? a.endMs, b.originalEnd ?? b.endMs)
+        }
         a.memo = [a.memo, b.memo].filter { !$0.isEmpty }.joined(separator: "\n")
         a.manuallyEdited = true
-        for segment in b.segments { segment.block = a }
-        for cut in b.cuts { cut.block = a }
+        a.splitUndo = nil
+        transferContents(from: b, to: a)
         context.delete(b)
         save()
     }
 
     /// `ms` の位置で2つに分ける。前半は元のブロック、後半は新しいブロックになる。
-    /// 後半に収まるセグメントとカットは新しいブロックに移し、`ms` をまたぐセグメントは消す
+    /// 後半のセグメントとカットは新しいブロックへ移す。境界をまたぐ結果は取り消しに備えて残す。
     @discardableResult
     func split(_ block: Block, at ms: Int) -> Block? {
         guard canEditRange,
-              let (head, tail) = splitRange(block.range, at: ms, minLengthMs: Self.minLengthMs),
+              let (head, tail) = splitRange(block.range, at: ms, minLengthMs: Self.minSplitLengthMs),
               let recording = block.recording else { return nil }
         let original = block.range
+        let undo = BlockSplitUndo(
+            headID: block.id,
+            order: (recording.blocks.compactMap { $0.splitUndo?.order }.max() ?? 0) + 1,
+            range: original, originalStart: block.originalStart, originalEnd: block.originalEnd,
+            editGroup: block.editGroup
+        )
         block.originalStart = block.originalStart ?? original.startMs
         block.originalEnd = block.originalEnd ?? original.endMs
         block.editGroup = block.editGroup ?? block.id
@@ -132,25 +149,25 @@ struct BlockService {
         block.manuallyEdited = true
         let newBlock = Block(startMs: tail.startMs, endMs: tail.endMs, status: block.status, manuallyEdited: true)
         newBlock.title = block.title
+        newBlock.splitUndo = undo
         newBlock.editGroup = block.editGroup
         newBlock.originalStart = block.originalStart
         newBlock.originalEnd = block.originalEnd
         newBlock.deletedFrom = block.deletedFrom
         context.insert(newBlock)
         newBlock.recording = recording
-        for segment in block.segments {
+        for segment in Array(block.segments) {
             if segment.startMs >= tail.startMs {
                 segment.block = newBlock
             }
         }
-        for cut in block.cuts {
-            guard let part = cut.range.intersection(tail) else { continue }
+        for cut in Array(block.cuts) {
             if cut.startMs >= tail.startMs {
                 cut.block = newBlock
-            } else {
+            } else if cut.endMs > ms {
                 // 分割位置をまたぐカットは両方に分ける
-                cut.endMs = head.endMs
-                let newCut = Cut(startMs: part.startMs, endMs: part.endMs)
+                let newCut = Cut(startMs: ms, endMs: cut.endMs)
+                cut.endMs = ms
                 context.insert(newCut)
                 newCut.block = newBlock
             }
@@ -159,29 +176,63 @@ struct BlockService {
         return newBlock
     }
 
-    /// 端を動かせる範囲
+    /// 最後に分割した組を優先する。別のブロックが空いた範囲を使っていれば、
+    /// それを消したり重ねたりせずに、その組の取り消しを止める。
+    func lastSplit(in siblings: [Block]) -> (head: Block, tail: Block)? {
+        guard let tail = siblings.filter({ $0.splitUndo != nil }).max(by: {
+            ($0.splitUndo?.order ?? 0) < ($1.splitUndo?.order ?? 0)
+        }), let undo = tail.splitUndo,
+           let head = siblings.first(where: { $0.id == undo.headID }) else { return nil }
+        return (head, tail)
+    }
+
+    func undoSplit(head: Block, tail: Block) -> Bool {
+        guard canEditRange, let undo = tail.splitUndo, undo.headID == head.id,
+              let recording = head.recording, head.deletedFrom == tail.deletedFrom,
+              !recording.blocks.contains(where: {
+                  $0.id != head.id && $0.id != tail.id && $0.range.overlaps(undo.range)
+              }) else { return false }
+        head.startMs = undo.range.startMs
+        head.endMs = undo.range.endMs
+        head.originalStart = undo.originalStart
+        head.originalEnd = undo.originalEnd
+        head.editGroup = undo.editGroup
+        transferContents(from: tail, to: head)
+        context.delete(tail)
+        save()
+        return true
+    }
+
+    private func transferContents(from source: Block, to target: Block) {
+        for segment in Array(source.segments) { segment.block = target }
+        for cut in Array(source.cuts) { cut.block = target }
+    }
+
+    /// 端は隣のブロックを越えない。短いブロックも現在の長さから調整できる。
     func limits(_ block: Block, edge: BlockEdge) -> ClosedRange<Int> {
         guard let recording = block.recording else { return block.startMs...block.endMs }
         let blocks = Self.sorted(recording)
         guard let index = blocks.firstIndex(where: { $0.id == block.id }) else { return block.startMs...block.endMs }
         return boundaryLimits(of: index, edge: edge, in: blocks.map(\.range),
-                              totalMs: recording.durationMs, minLengthMs: Self.minLengthMs)
+                              totalMs: recording.durationMs, minLengthMs: min(Self.minLengthMs, block.range.durationMs))
     }
 
-    /// 端を動かす。動かせる範囲に収める。ドラッグ中は `commit` をfalseにして、離したときに保存する。
-    /// 範囲に収まらなくなったセグメントは保存するときに消す（ドラッグ中に戻しても消えないように）
-    func moveEdge(_ block: Block, _ edge: BlockEdge, to ms: Int, commit: Bool) {
+    /// ドラッグを終えた境界を保存する。元の範囲は全体再生に反映するトリムの算出に使う。
+    func moveEdge(_ block: Block, _ edge: BlockEdge, to ms: Int) {
         guard canEditRange else { return }
-        let clamped = min(max(ms, limits(block, edge: edge).lowerBound), limits(block, edge: edge).upperBound)
+        let bounds = limits(block, edge: edge)
+        let clamped = min(max(ms, bounds.lowerBound), bounds.upperBound)
+        let before = block.range
+        let current = edge == .start ? before.startMs : before.endMs
+        guard current != clamped else { return }
         switch edge {
         case .start: if block.startMs != clamped { block.startMs = clamped }
         case .end: if block.endMs != clamped { block.endMs = clamped }
         }
         block.manuallyEdited = true
-        if commit {
-            // 範囲外の結果は validSegments で隠し、再拡張に備えて保持する。
-            save()
-        }
+        block.originalStart = min(block.originalStart ?? before.startMs, before.startMs, block.startMs)
+        block.originalEnd = max(block.originalEnd ?? before.endMs, before.endMs, block.endMs)
+        save()
     }
 
     func save() {

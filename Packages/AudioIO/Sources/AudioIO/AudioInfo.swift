@@ -12,7 +12,11 @@ public func audioInfo(of url: URL) async throws -> AudioInfo {
           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee else {
         throw AudioIOError.unreadable("format description")
     }
-    let ms = Int((duration.seconds * 1000).rounded())
+    let seconds = duration.seconds
+    guard seconds.isFinite, seconds >= 0.001, seconds < Double(Int.max / 1000) else {
+        throw AudioIOError.unreadable("音声の長さを取得できません")
+    }
+    let ms = Int((seconds * 1000).rounded())
     let recordedAt = try? await asset.load(.creationDate)?.load(.dateValue)
     return AudioInfo(durationMs: ms, sampleRate: asbd.mSampleRate, channels: Int(asbd.mChannelsPerFrame),
                      recordedAt: recordedAt)

@@ -13,8 +13,9 @@ final class PlayerModel {
     private(set) var errorMessage: String?
     var rate: Float = 1 {
         didSet {
+            syncPosition()
             player?.currentItem?.audioTimePitchAlgorithm = rate <= 2 ? .timeDomain : .varispeed
-            if isPlaying { player?.playImmediately(atRate: rate) }
+            if isPlaying && !waitingForInitialSeek { player?.playImmediately(atRate: rate) }
             updateNowPlaying()
         }
     }
@@ -22,6 +23,7 @@ final class PlayerModel {
     private var player: AVPlayer?
     private var url: URL?
     private var title = ""
+    private var blockID: UUID?
     private var scope = TimeRange(startMs: 0, endMs: 0)
     private(set) var cuts: [TimeRange] = []
     private var preparation: Task<Void, Never>?
@@ -29,20 +31,24 @@ final class PlayerModel {
     private var resumeAfterScrub: Bool?
     private var seekGeneration = 0
     private var seeking = false
+    private var waitingForInitialSeek = false
     private var previewEnd: Int?
 
     var duration: Int { editedDurationMs(block: scope, cuts: cuts) }
     var elapsed: Int { toEditedMs(positionMs, cuts: cuts) - scope.startMs }
 
-    func load(url: URL, title: String, scope: TimeRange) {
+    func load(url: URL, title: String, scope: TimeRange, blockID: UUID? = nil) {
         self.title = title
-        if self.url != url || self.scope != scope {
+        if self.url != url || self.scope != scope || self.blockID != blockID {
+            let sameTarget = self.url == url && self.blockID == blockID
             stop()
+            let previousPosition = positionMs
             self.url = url
             self.scope = scope
+            self.blockID = blockID
             cuts = []
             player = nil
-            positionMs = scope.startMs
+            positionMs = sameTarget ? min(max(previousPosition, scope.startMs), scope.endMs) : scope.startMs
             hasPosition = true
         }
         updateNowPlaying()
@@ -57,7 +63,6 @@ final class PlayerModel {
         player = nil
         if resume { play(from: positionMs, until: previewEnd) }
         else { seek(to: positionMs) }
-        updateNowPlaying()
     }
 
     private func prepare() async throws -> AVPlayer {
@@ -79,6 +84,7 @@ final class PlayerModel {
             }
         }
         try Task.checkCancellation()
+        guard composition.duration > .zero else { throw CocoaError(.fileReadCorruptFile) }
         try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
         try AVAudioSession.sharedInstance().setActive(true)
         let item = AVPlayerItem(asset: composition)
@@ -105,17 +111,35 @@ final class PlayerModel {
         seekGeneration += 1
         let generation = seekGeneration
         seeking = player != nil
-        player?.seek(to: time(elapsed), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        player?.seek(to: time(elapsed), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor in
                 guard let self, self.seekGeneration == generation else { return }
                 self.seeking = false
+                if self.waitingForInitialSeek {
+                    self.waitingForInitialSeek = false
+                    guard self.isPlaying, let player = self.player else { return }
+                    guard finished else {
+                        self.errorMessage = "指定した再生位置へ移動できませんでした"
+                        self.pause()
+                        return
+                    }
+                    player.playImmediately(atRate: self.rate)
+                    self.startTicker()
+                } else if finished {
+                    self.syncPosition()
+                }
+                self.updateNowPlaying()
             }
         }
         updateNowPlaying()
     }
 
     func play(from ms: Int, until: Int? = nil) {
-        guard duration > 0 else { pause(); return }
+        guard duration > 0 else {
+            pause()
+            errorMessage = "再生できる音声範囲がありません"
+            return
+        }
         pause()
         previewEnd = until
         seek(to: ms)
@@ -126,17 +150,16 @@ final class PlayerModel {
                 let player = try await prepare()
                 try Task.checkCancellation()
                 player.currentItem?.forwardPlaybackEndTime = previewEnd.map { time(toEditedMs($0, cuts: cuts) - scope.startMs) } ?? .invalid
-                seek(to: positionMs)
                 RemoteControl.shared.attach(self)
-                player.playImmediately(atRate: rate)
                 errorMessage = nil
-                updateNowPlaying()
-                startTicker()
+                waitingForInitialSeek = true
+                seek(to: positionMs)
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 isPlaying = false
+                updateNowPlaying()
                 errorMessage = "音声を再生できませんでした：\(error.localizedDescription)"
             }
         }
@@ -148,12 +171,17 @@ final class PlayerModel {
     func pause() {
         preparation?.cancel()
         preparation = nil
+        waitingForInitialSeek = false
         player?.pause()
         syncPosition()
         isPlaying = false
         ticker?.cancel()
         ticker = nil
         updateNowPlaying()
+    }
+
+    func scrubEdited(to ms: Int, ended: Bool) {
+        scrub(to: sourcePosition(forEditedMs: ms, block: scope, cuts: cuts), ended: ended)
     }
 
     func scrub(to ms: Int, ended: Bool) {
@@ -188,11 +216,20 @@ final class PlayerModel {
     private func startTicker() {
         ticker?.cancel()
         ticker = Task { [weak self] in
+            var lastRate: Float?
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
                 guard let self, let player = self.player else { return }
                 self.syncPosition()
-                if let error = player.currentItem?.error { self.errorMessage = error.localizedDescription }
+                if let error = player.currentItem?.error {
+                    self.errorMessage = error.localizedDescription
+                    self.pause()
+                    return
+                }
+                if player.rate != lastRate {
+                    self.updateNowPlaying()
+                    lastRate = player.rate
+                }
                 if player.timeControlStatus == .paused && !self.seeking {
                     self.pause()
                     self.previewEnd = nil
@@ -208,7 +245,7 @@ final class PlayerModel {
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyPlaybackDuration: Double(duration) / 1000,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(elapsed) / 1000,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying && !waitingForInitialSeek ? Double(player?.rate ?? 0) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(rate)
         ])
     }
@@ -234,11 +271,15 @@ private final class RemoteControl {
         let center = MPRemoteCommandCenter.shared()
         let seek = center.changePlaybackPositionCommand
         seek.isEnabled = true
-        let target = seek.addTarget { @Sendable [weak self] event in
+        let target = seek.addTarget { @Sendable [weak self, weak player] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent,
                   event.positionTime.isFinite else { return .commandFailed }
-            let ms = Int(event.positionTime * 1000)
-            Task { @MainActor in self?.owner?.seekEdited(ms) }
+            let seconds = event.positionTime
+            Task { @MainActor in
+                guard let player, self?.isAttached(player) == true else { return }
+                let milliseconds = min(Double(player.duration), max(0, seconds * 1000))
+                player.seekEdited(Int(milliseconds.rounded()))
+            }
             return .success
         }
         targets.append((seek, target))
@@ -265,9 +306,10 @@ private final class RemoteControl {
     private func add(_ command: MPRemoteCommand, _ action: @escaping @MainActor @Sendable (PlayerModel) -> Void) {
         command.isEnabled = true
         // 呼ばれるスレッドは決まっていないので、メインに移してから触る
-        let target = command.addTarget { @Sendable [weak self] _ in
+        let owner = owner
+        let target = command.addTarget { @Sendable [weak self, weak owner] _ in
             Task { @MainActor in
-                guard let owner = self?.owner else { return }
+                guard let owner, self?.isAttached(owner) == true else { return }
                 action(owner)
             }
             return .success

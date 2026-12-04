@@ -21,14 +21,18 @@ struct EditorService {
 
     /// `range` をカットに加える。変わらなければnil
     func addCut(_ range: TimeRange, to block: Block) -> EditorEdit? {
-        let before = Self.cutRanges(block)
-        return setCuts(normalizeCuts(block: block.range, cuts: before + [range]), of: block, before: before)
+        guard let selected = range.intersection(block.range) else { return nil }
+        let scope = block.recording?.fullRange ?? block.range
+        let before = normalizeCuts(block: scope, cuts: block.cuts.map(\.range))
+        return setCuts(normalizeCuts(block: scope, cuts: before + [selected]), of: block, before: before)
     }
 
     /// `range` に重なるカットを取り除く。変わらなければnil
     func removeCut(_ range: TimeRange, from block: Block) -> EditorEdit? {
-        let before = Self.cutRanges(block)
-        return setCuts(uncut(range, cuts: before), of: block, before: before)
+        guard let selected = range.intersection(block.range) else { return nil }
+        let scope = block.recording?.fullRange ?? block.range
+        let before = normalizeCuts(block: scope, cuts: block.cuts.map(\.range))
+        return setCuts(uncut(selected, cuts: before), of: block, before: before)
     }
 
     /// テキストを直す。文字起こし結果と同じなら修正を消す。変わらなければnil

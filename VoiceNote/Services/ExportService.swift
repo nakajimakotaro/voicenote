@@ -4,7 +4,7 @@ import Foundation
 import SwiftData
 
 /// 書き出し。txtとカットを適用したmp3を一時フォルダ（tmp/work/export/）に作り、共有シートに渡すURLを返す。
-/// 前回の書き出しは始める前に消す。時刻はtxtもmp3もカット後の時間で揃える
+/// 書き出しごとに作業フォルダを分ける。時刻はtxtもmp3もカット後の時間で揃える
 @MainActor
 struct ExportService {
     enum Kind: String, CaseIterable, Identifiable {
@@ -85,6 +85,7 @@ struct ExportService {
 
     /// - Parameter onProgress: mp3を1つ作り終えるごとに（作り終えた数, 全体の数）で呼ぶ
     func export(_ request: Request, onProgress: (Int, Int) -> Void) async throws -> Output {
+        try Task.checkCancellation()
         let recording = request.recording
         let blocks = try request.blocks.filter { $0.deletedFrom == nil }.map(snapshot)
         if request.kind.includesTxt && !blocks.contains(where: { $0.segments.contains { $0.text != nil } }) {
@@ -93,6 +94,10 @@ struct ExportService {
         let source = FileLayout.source(recording.id, fileName: recording.sourceFileName)
         let directory = FileLayout.exportDir.appendingPathComponent(UUID().uuidString)
         try FileLayout.ensureDirectory(directory)
+        var finished = false
+        defer {
+            if !finished { try? FileManager.default.removeItem(at: directory) }
+        }
 
         var taken: Set<String> = []
         func url(name: String, ext: String) -> URL {
@@ -106,6 +111,7 @@ struct ExportService {
         if request.kind.includesTxt {
             let groups = request.combineTxt && blocks.count > 1 ? [blocks] : blocks.map { [$0] }
             for group in groups {
+                try Task.checkCancellation()
                 let txt = formatTxt(TxtInput(recordingName: recording.name, recordedAt: recording.createdAt,
                                              blocks: group))
                 let file = url(name: group.count == 1 ? group[0].title : recording.name, ext: "txt")
@@ -129,6 +135,7 @@ struct ExportService {
                 onProgress(i + 1, targets.count)
             }
         }
+        finished = !files.isEmpty
         return Output(files: files, singleTxt: texts.count == 1 ? texts[0] : nil, skippedMp3: skipped)
     }
 
