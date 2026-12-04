@@ -10,6 +10,10 @@ final class Block {
     var endMs: Int
     var title: String
     var statusRaw: String
+    var deletedFrom: String?
+    var editGroup: UUID?
+    var originalStart: Int?
+    var originalEnd: Int?
     var memo: String
     var manuallyEdited: Bool
 

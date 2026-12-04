@@ -18,6 +18,7 @@ final class TranscriptionService {
     }
 
     /// 実行中の録音
+    private(set) var stage = ""
     private(set) var runningId: UUID?
     /// 最後に止まった理由（録音ごと）。次に開始したら消える
     private(set) var stops: [UUID: Stop] = [:]
@@ -29,6 +30,7 @@ final class TranscriptionService {
 
     private let container: ModelContainer
     private var context: ModelContext { container.mainContext }
+    private var preparingCancelled = false
     private var worker: Task<Stop?, Never>?
     /// 終わったあとの後始末まで含めたTask
     private var task: Task<Void, Never>?
@@ -54,7 +56,8 @@ final class TranscriptionService {
     func prepareSegments(_ recording: Recording) async throws {
         let targets = recording.blocks.compactMap { block -> (Block, [TimeRange])? in
             guard block.status == .selected else { return nil }
-            let gaps = uncoveredRanges(block: block.range, covered: block.segments.map(\.range))
+            let valid = block.validSegments(block.segments)
+            let gaps = block.missingAudio(covered: valid.map(\.range))
             return gaps.isEmpty ? nil : (block, gaps)
         }
         guard !targets.isEmpty else { return }
@@ -72,7 +75,7 @@ final class TranscriptionService {
         }.value
         for ((block, _), segments) in zip(targets, segmentRanges) {
             // 待っているあいだに覆われた部分には作らない
-            let covered = block.segments.map(\.range)
+            let covered = block.validSegments(block.segments).map(\.range)
             for range in segments where !covered.contains(where: { $0.overlaps(range) }) {
                 let segment = Segment(startMs: range.startMs, endMs: range.endMs)
                 context.insert(segment)
@@ -105,23 +108,33 @@ final class TranscriptionService {
             stops[recording.id] = .error("APIキーを読み出せませんでした")
             return
         }
+        preparingCancelled = false
+        runningId = recording.id
+        stage = "編集済み音声の範囲を準備中"
         do {
             try await prepareSegments(recording)
         } catch {
-            stops[recording.id] = .error("解析結果を読み込めませんでした")
+            runningId = nil
+            stops[recording.id] = .error("送信準備に失敗しました：\(error.localizedDescription)")
             return
         }
 
+        if preparingCancelled {
+            runningId = nil
+            return
+        }
         let settings = AppSettings.current(in: context)
         let id = recording.id
+        let allowed = Set(recording.blocks.filter { $0.status == .selected }.flatMap { $0.validSegments($0.segments) }.map(\.id))
         let config = TranscriptionQueue.Config(
+            allowed: allowed,
             recordingId: id,
             sourceURL: FileLayout.source(id, fileName: recording.sourceFileName),
             model: AppSettings.transcriptionModel,
             language: settings.language,
             client: OpenAIClient(apiKey: apiKey, workDir: FileLayout.tmpDir)
         )
-        runningId = id
+        stage = "音声の生成・送信中"
         IdleTimer.set(.transcription, active: true)
         let container = container
         // キューはメインスレッドの外で作る。止めるときはこのTaskをキャンセルする
@@ -136,7 +149,7 @@ final class TranscriptionService {
             } catch OpenAIClient.Failure.unauthorized {
                 return .unauthorized
             } catch {
-                return .error("文字起こしを続けられませんでした")
+                return .error("文字起こしを続けられませんでした：\(error.localizedDescription)")
             }
         }
         self.worker = worker
@@ -158,6 +171,7 @@ final class TranscriptionService {
 
     /// 止める。送信中のセグメントは未送信に戻る
     func stop() async {
+        preparingCancelled = true
         worker?.cancel()
         await task?.value
     }
@@ -170,7 +184,10 @@ final class TranscriptionService {
                 segment.attempts = 0
             }
         }
-        try? context.save()
+        do { try context.save() } catch {
+            stops[recording.id] = .error("再試行を保存できませんでした：\(error.localizedDescription)")
+            return
+        }
         await start(recording)
     }
 
@@ -178,6 +195,7 @@ final class TranscriptionService {
         switch event {
         case .rateLimited(let until): rateLimitedUntil = until
         case .resumed: rateLimitedUntil = nil
+        case .phase(let message): stage = message
         }
     }
 

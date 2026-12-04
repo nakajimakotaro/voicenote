@@ -4,7 +4,7 @@ import Foundation
 /// multipartの本文はファイルに書き、`URLSession.upload(for:fromFile:)` で送る。
 /// APIキーはリクエストのヘッダーにだけ入れ、エラーやログには出さない
 struct OpenAIClient: Sendable {
-    enum Failure: Error, Equatable {
+    enum Failure: LocalizedError, Equatable {
         /// 401。APIキーが無効
         case unauthorized
         /// 429。`Retry-After` があればその秒数
@@ -13,6 +13,15 @@ struct OpenAIClient: Sendable {
         case retryable(String)
         /// 再試行しても直らないエラー（400など）
         case rejected(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .unauthorized: "APIキーの認証に失敗しました"
+            case .rateLimited: "APIの利用制限に達しました"
+            case .retryable(let reason): reason
+            case .rejected(let code): "APIが送信を拒否しました（HTTP \(code)）"
+            }
+        }
     }
 
     struct Request: Sendable {
@@ -63,6 +72,10 @@ struct OpenAIClient: Sendable {
         case 401:
             throw Failure.unauthorized
         case 429:
+            if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data),
+               envelope.error.code == "insufficient_quota" {
+                throw Failure.retryable("APIの利用枠を確認してください")
+            }
             let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
             throw Failure.rateLimited(retryAfter: seconds.map { .milliseconds(Int($0 * 1000)) })
         case 408, 409, 500...:
@@ -71,6 +84,11 @@ struct OpenAIClient: Sendable {
             // 本文にはキーの一部が含まれることがあるので表示しない
             throw Failure.rejected(http.statusCode)
         }
+    }
+
+    private struct ErrorEnvelope: Decodable {
+        struct Detail: Decodable { let code: String? }
+        let error: Detail
     }
 
     private struct Response: Decodable {

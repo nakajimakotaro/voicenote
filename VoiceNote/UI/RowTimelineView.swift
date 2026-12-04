@@ -57,6 +57,7 @@ struct RowTimelineView: View {
                     canvas
                         .contentShape(Rectangle())
                         .onTapGesture { location in onTap(ms(atX: location.x, width: geo.size.width)) }
+                    handles(width: geo.size.width)
                     RowPlayhead(
                         player: player,
                         rowStartMs: rowStartMs,
@@ -65,7 +66,6 @@ struct RowTimelineView: View {
                         width: geo.size.width,
                         spaceName: spaceName
                     )
-                    handles(width: geo.size.width)
                 }
                 .coordinateSpace(.named(spaceName))
             }
@@ -203,7 +203,8 @@ private struct RowPlayhead: View {
                         .fill(.red)
                         .frame(width: dragging ? 10 : 8, height: dragging ? 10 : 8)
                 }
-                .frame(width: 36, height: RowTimelineView.height)
+                .frame(width: 32, height: 18, alignment: .top)
+                .clipped()
                 .contentShape(Rectangle())
                 .highPriorityGesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .named(spaceName))
@@ -211,7 +212,11 @@ private struct RowPlayhead: View {
                         .onChanged { player.scrub(to: clampedMs(atX: $0.location.x), ended: false) }
                         .onEnded { player.scrub(to: clampedMs(atX: $0.location.x), ended: true) }
                 )
-                .position(x: x, y: RowTimelineView.height / 2)
+                .position(x: x, y: 9)
+                .overlay(alignment: .topLeading) {
+                    Rectangle().fill(.red).frame(width: 2, height: RowTimelineView.height)
+                        .offset(x: x - 1).allowsHitTesting(false)
+                }
                 .accessibilityLabel("再生位置")
             }
         }

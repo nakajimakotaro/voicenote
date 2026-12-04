@@ -6,11 +6,103 @@ import UIKit
 /// エディタ（ブロック詳細）。上に波形、下にセグメントごとのテキストを並べ、再生と連動させる。
 /// カット、取り消し / やり直し、テキストの修正、タイトルとメモ、倍速を扱う
 struct EditorView: View {
+    @Environment(\.modelContext) private var context
+    @Environment(TranscriptionService.self) private var transcription
+    let block: Block
+    @State private var selected: UUID?
+    @State private var persistence = EditPersistence.shared
+    @State private var undoSplits: [(head: UUID, tail: UUID)] = []
+    @State private var draft: Int?
+    @State private var adjusting: BlockEdge?
+    @State private var revision = 0
+
+    var body: some View {
+        if let recording = block.recording {
+            let group = block.editGroup ?? block.id
+            let siblings = BlockService.sorted(recording).filter { ($0.editGroup ?? $0.id) == group }
+            let current = siblings.first { $0.id == selected } ?? block
+            let service = BlockService(context: context, transcribing: transcription.runningId == recording.id)
+            VStack(spacing: 4) {
+                if siblings.count > 1 {
+                    Picker("編集するブロック", selection: Binding(get: { current.id }, set: { selected = $0 })) {
+                        ForEach(siblings) { part in
+                            Text("\(BlockService.displayTitle(part))（\(Format.duration(ms: part.startMs))〜）").tag(part.id)
+                        }
+                    }.pickerStyle(.menu)
+                }
+                DisclosureGroup("ブロックの範囲を調整") {
+                    edgeSlider(.start, block: current, service: service)
+                    edgeSlider(.end, block: current, service: service)
+                }.padding(.horizontal).disabled(!service.canEditRange)
+                if let split = undoSplits.last {
+                    Button("分割を取り消す") {
+                        if let head = siblings.first(where: { $0.id == split.head }),
+                           let tail = siblings.first(where: { $0.id == split.tail }) {
+                            let title = head.title, memo = head.memo, status = head.status
+                            service.merge(head, tail)
+                            head.title = title
+                            head.memo = memo
+                            head.status = status
+                            service.save()
+                            selected = head.id
+                            revision += 1
+                        }
+                        undoSplits.removeLast()
+                    }.disabled(!service.canEditRange)
+                }
+                BlockEditorDetail(block: current, onSplit: { ms in
+                    if let tail = service.split(current, at: ms) {
+                        undoSplits.append((current.id, tail.id))
+                        selected = tail.id
+                    }
+                }, canSplit: service.canEditRange)
+                .id("\(current.id)-\(revision)")
+            }
+            .alert("編集内容の保存", isPresented: Binding(get: { persistence.errorMessage != nil },
+                                                       set: { if !$0 { persistence.errorMessage = nil } })) {
+                Button("閉じる") { persistence.errorMessage = nil }
+            } message: { Text(persistence.errorMessage ?? "") }
+        }
+    }
+
+    private func edgeSlider(_ edge: BlockEdge, block: Block, service: BlockService) -> some View {
+        let limits = service.limits(block, edge: edge)
+        let lo = max(limits.lowerBound, block.originalStart ?? block.startMs)
+        let hi = min(limits.upperBound, block.originalEnd ?? block.endMs)
+        let value = edge == .start ? block.startMs : block.endMs
+        let shown = adjusting == edge ? draft ?? value : value
+        return HStack {
+            Text(edge == .start ? "開始" : "終了")
+            Slider(value: Binding(get: { Double(shown) }, set: { draft = Int($0.rounded()); adjusting = edge }),
+                   in: Double(lo)...Double(max(lo + 1, hi)), onEditingChanged: { editing in
+                if !editing, let draft {
+                    block.originalStart = block.originalStart ?? block.startMs
+                    block.originalEnd = block.originalEnd ?? block.endMs
+                    block.editGroup = block.editGroup ?? block.id
+                    service.moveEdge(block, edge, to: min(max(draft, lo), hi), commit: true)
+                    self.draft = nil
+                    adjusting = nil
+                    revision += 1
+                    undoSplits.removeAll()
+                }
+            }).disabled(hi <= lo)
+            Text(Format.duration(ms: shown)).monospacedDigit()
+        }
+    }
+}
+
+private struct BlockEditorDetail: View {
+    let onSplit: (Int) -> Void
+    let canSplit: Bool
     @Environment(\.modelContext) private var modelContext
     let block: Block
     /// 文字起こしは別のコンテキストで保存されるので、関連ではなく@Queryで購読する
-    @Query private var segments: [Segment]
-    @Query private var cutModels: [Cut]
+    @Query private var storedSegments: [Segment]
+    private var segments: [Segment] {
+        let valid = Set(block.validSegments(storedSegments).map(\.id))
+        return storedSegments.filter { block.range.intersection($0.range) == $0.range &&
+            (valid.contains($0.id) || visibility(of: $0.range, cuts: block.effectiveCuts) == .hidden) }
+    }
     @State private var model: EditorModel
     @State private var player = PlayerModel()
     @State private var editingSegment: Segment?
@@ -27,14 +119,13 @@ struct EditorView: View {
         case failed(String)
     }
 
-    init(block: Block) {
+    init(block: Block, onSplit: @escaping (Int) -> Void, canSplit: Bool) {
+        self.onSplit = onSplit
+        self.canSplit = canSplit
         self.block = block
         let id = block.id
-        _segments = Query(filter: #Predicate<Segment> { segment in
+        _storedSegments = Query(filter: #Predicate<Segment> { segment in
             if let block = segment.block { return block.id == id } else { return false }
-        }, sort: \.startMs)
-        _cutModels = Query(filter: #Predicate<Cut> { cut in
-            if let block = cut.block { return block.id == id } else { return false }
         }, sort: \.startMs)
         _model = State(initialValue: EditorModel(block: block.range))
     }
@@ -42,7 +133,7 @@ struct EditorView: View {
     private var service: EditorService { EditorService(context: modelContext) }
 
     var body: some View {
-        let cuts = normalizeCuts(block: block.range, cuts: cutModels.map(\.range))
+        let cuts = block.effectiveCuts
         VStack(spacing: 0) {
             waveform(cuts)
             Divider()
@@ -56,6 +147,12 @@ struct EditorView: View {
             PlaybackFollower(player: player, model: model, ranges: segments.map(\.range), ids: segments.map(\.id))
         }
         .task { await load(cuts) }
+        .onChange(of: block.title) {
+            if let recording = block.recording {
+                player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName),
+                            title: BlockService.displayTitle(block), scope: block.range)
+            }
+        }
         .onChange(of: cuts) { player.setCuts($1) }
         .onChange(of: model.selection) {
             if case .failed = clipPhase { clipPhase = .idle }
@@ -82,7 +179,7 @@ struct EditorView: View {
 
     private func load(_ cuts: [TimeRange]) async {
         guard let recording = block.recording else { return }
-        player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName), title: recording.name)
+        player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName), title: BlockService.displayTitle(block), scope: block.range)
         player.setCuts(cuts)
         if !block.range.contains(player.positionMs) { player.seek(to: block.startMs) }
         await model.loadPeaks(recordingId: recording.id)
@@ -92,9 +189,9 @@ struct EditorView: View {
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Button("取り消す", systemImage: "arrow.uturn.backward") { model.undo(service) }
-                .disabled(!model.history.canUndo)
+                .disabled(!canSplit || !model.history.canUndo)
             Button("やり直す", systemImage: "arrow.uturn.forward") { model.redo(service) }
-                .disabled(!model.history.canRedo)
+                .disabled(!canSplit || !model.history.canRedo)
             Button("タイトルとメモ", systemImage: "square.and.pencil") { showingInfo = true }
             Button("書き出し", systemImage: "square.and.arrow.up") {
                 player.pause()
@@ -135,7 +232,7 @@ struct EditorView: View {
                         }
                     }
                 )) {
-                    Label("範囲を選ぶ", systemImage: "selection.pin.in.out")
+                    Label(model.selection == nil ? "切り抜き範囲を選ぶ" : "範囲選択を解除", systemImage: "selection.pin.in.out")
                 }
                 .toggleStyle(.button)
                 Spacer()
@@ -229,10 +326,12 @@ struct EditorView: View {
     }
 
     private func addCut(_ range: TimeRange) {
+        guard canSplit else { return }
         model.record(service.addCut(range, to: block))
     }
 
     private func removeCut(_ range: TimeRange) {
+        guard canSplit else { return }
         model.record(service.removeCut(range, from: block))
     }
 
@@ -267,6 +366,11 @@ struct EditorView: View {
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            Button("再生位置で分割", systemImage: "scissors") {
+                let ms = player.splitPosition()
+                player.pause()
+                onSplit(ms)
+            }.disabled(!canSplit || splitRange(block.range, at: player.positionMs, minLengthMs: BlockService.minLengthMs) == nil)
             EditorPlayerBar(player: player, block: block.range, cuts: cuts)
             if let error = player.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
@@ -470,14 +574,40 @@ private struct EditorPlayerBar: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 20) {
+            Slider(value: Binding(get: { Double(player.elapsed) }, set: { player.seekEdited(Int($0.rounded())) }),
+                   in: 0...Double(max(1, player.duration)))
+                .disabled(player.duration == 0)
+                .overlay {
+                    GeometryReader { geometry in
+                        Color.clear.contentShape(Rectangle())
+                            .onTapGesture { location in
+                                let fraction = min(1, max(0, location.x / max(1, geometry.size.width)))
+                                player.seekEdited(Int((Double(fraction) * Double(player.duration)).rounded()))
+                            }
+                            .gesture(DragGesture(minimumDistance: 2)
+                                .onChanged { move in
+                                    let fraction = min(1, max(0, move.location.x / max(1, geometry.size.width)))
+                                    player.seekEdited(Int(Double(fraction) * Double(player.duration)))
+                                }
+                            )
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityLabel("ブロック内の再生位置")
+            HStack(spacing: 12) {
+                Button("30秒戻る", systemImage: "gobackward.30") { seek(by: -30_000) }
+                Button("10秒戻る", systemImage: "gobackward.10") { seek(by: -10_000) }
                 Button("5秒戻る", systemImage: "gobackward.5") { seek(by: -5_000) }
                 Button(player.isPlaying ? "一時停止" : "再生", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
                     toggle()
                 }
                 .font(.title2)
                 Button("5秒進む", systemImage: "goforward.5") { seek(by: 5_000) }
-                Spacer()
+                Button("10秒進む", systemImage: "goforward.10") { seek(by: 10_000) }
+                Button("30秒進む", systemImage: "goforward.30") { seek(by: 30_000) }
+            }
+            .labelStyle(.iconOnly)
+            HStack {
                 Text("\(Format.duration(ms: edited(player.positionMs))) / \(Format.duration(ms: edited(block.endMs)))")
                     .font(.subheadline)
                     .monospacedDigit()
@@ -486,7 +616,7 @@ private struct EditorPlayerBar: View {
             .labelStyle(.iconOnly)
             HStack {
                 Picker("再生速度", selection: $player.rate) {
-                    ForEach(PlayerModel.rates, id: \.self) { rate in
+                    ForEach(PlayerModel.rates + [3, 4], id: \.self) { rate in
                         Text(rate.formatted(.number.precision(.fractionLength(1 ... 2))) + "倍").tag(rate)
                     }
                 }
@@ -512,7 +642,7 @@ private struct EditorPlayerBar: View {
     }
 
     private func seek(by delta: Int) {
-        player.seek(to: min(max(player.positionMs + delta, block.startMs), block.endMs))
+        player.seekEdited(player.elapsed + delta)
     }
 }
 
@@ -591,12 +721,12 @@ private struct BlockInfoSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完了") { dismiss() }
+                    Button("完了") { block.manuallyEdited = true; dismiss() }
                 }
             }
         }
         .presentationDetents([.medium, .large])
-        .onDisappear { try? modelContext.save() }
+        .onDisappear { EditPersistence.shared.save(modelContext) }
     }
 }
 

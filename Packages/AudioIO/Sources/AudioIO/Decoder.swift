@@ -2,7 +2,7 @@ import AVFoundation
 
 /// 音声ファイルを指定のサンプルレートのモノラルFloat32に変換しながら少しずつ読む。
 /// 全体をメモリに展開しない。1つのTaskの中だけで使う
-final class PCMReader: @unchecked Sendable {
+private final class AssetPCMReader: @unchecked Sendable {
     let sampleRate: Double
     private let reader: AVAssetReader
     private let output: AVAssetReaderTrackOutput
@@ -82,5 +82,81 @@ final class PCMReader: @unchecked Sendable {
         }
         guard status == kCMBlockBufferNoErr else { throw AudioIOError.unreadable("CMBlockBuffer \(status)") }
         return samples
+    }
+}
+
+/// AVAssetReader が指定形式への変換を開始できない場合も、同じ元ファイルと
+/// サンプル境界を使い、Audio File Services で小分けにデコードする。
+final class PCMReader: @unchecked Sendable {
+    private enum Source {
+        case asset(AssetPCMReader)
+        case file(FilePCMReader)
+    }
+    private let source: Source
+
+    init(url: URL, sampleRate: Double, startMs: Int = 0, endMs: Int? = nil) async throws {
+        do {
+            source = .asset(try await AssetPCMReader(url: url, sampleRate: sampleRate, startMs: startMs, endMs: endMs))
+        } catch {
+            try Task.checkCancellation()
+            source = .file(try FilePCMReader(url: url, sampleRate: sampleRate, startMs: startMs, endMs: endMs))
+        }
+    }
+
+    func read(appendingTo buffer: inout [Float]) async throws -> Bool {
+        switch source {
+        case .asset(let reader): return try await reader.read(appendingTo: &buffer)
+        case .file(let reader):
+            try Task.checkCancellation()
+            return try reader.read(appendingTo: &buffer)
+        }
+    }
+}
+
+private final class FilePCMReader: @unchecked Sendable {
+    let file: AVAudioFile
+    let end: AVAudioFramePosition
+    let converter: AVAudioConverter
+    let output: AVAudioPCMBuffer
+    private var readError: Error?
+
+    init(url: URL, sampleRate: Double, startMs: Int, endMs: Int?) throws {
+        let file = try AVAudioFile(forReading: url)
+        let input = file.processingFormat
+        guard let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let converter = AVAudioConverter(from: input, to: target),
+              let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096) else {
+            throw AudioIOError.unreadable("音声をモノラルに変換できません")
+        }
+        self.file = file
+        self.converter = converter
+        self.output = output
+        file.framePosition = min(file.length, Int64((Double(startMs) * input.sampleRate / 1000).rounded()))
+        end = min(file.length, endMs.map { Int64((Double($0) * input.sampleRate / 1000).rounded()) } ?? file.length)
+    }
+
+    func read(appendingTo samples: inout [Float]) throws -> Bool {
+        output.frameLength = 0
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { count, state in
+            let remaining = self.end - self.file.framePosition
+            guard remaining > 0 else { state.pointee = .endOfStream; return nil }
+            let frames = AVAudioFrameCount(min(Int64(count), remaining, 8192))
+            guard let input = AVAudioPCMBuffer(pcmFormat: self.file.processingFormat, frameCapacity: frames) else {
+                self.readError = AudioIOError.unreadable("音声バッファを作成できません")
+                state.pointee = .endOfStream
+                return nil
+            }
+            do { try self.file.read(into: input, frameCount: frames) }
+            catch { self.readError = error }
+            state.pointee = input.frameLength > 0 ? .haveData : .endOfStream
+            return input.frameLength > 0 ? input : nil
+        }
+        if let readError { throw readError }
+        if let error { throw error }
+        if let channel = output.floatChannelData?.pointee, output.frameLength > 0 {
+            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
+        }
+        return status != .endOfStream && output.frameLength > 0
     }
 }

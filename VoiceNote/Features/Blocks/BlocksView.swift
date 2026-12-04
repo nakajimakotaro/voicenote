@@ -11,6 +11,7 @@ struct BlocksView: View {
     @State private var model = BlocksViewModel()
     @State private var player = PlayerModel()
     @State private var confirmingReset = false
+    @State private var message: String?
     @State private var editing: Block?
     @State private var exporting: ExportTarget?
 
@@ -30,19 +31,37 @@ struct BlocksView: View {
             } else if !model.loaded {
                 ProgressView("読み込み中…")
             } else {
-                switch model.mode {
+                if recording.needsSilenceChoice == true {
+                    VStack(spacing: 18) {
+                        Text("無音部分を削除しますか？").font(.headline)
+                        Button("はい") { chooseSilence(true) }.buttonStyle(.borderedProminent)
+                        Button("いいえ") { chooseSilence(false) }.buttonStyle(.bordered)
+                    }
+                } else {
+                    switch model.mode {
                 case .timeline: timeline(items)
                 case .list: list(items)
+                    }
                 }
             }
         }
         .navigationTitle(recording.name)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbar }
+        .toolbar { if recording.needsSilenceChoice != true { toolbar } }
         .safeAreaInset(edge: .bottom) {
-            if model.loaded { bottomPanel(items) }
+            if model.loaded && recording.needsSilenceChoice != true { bottomPanel(items) }
         }
         .task { await load() }
+        .onChange(of: recording.playbackCuts) { player.setCuts($1) }
+        .alert("ブロック編集", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button("閉じる") { message = nil }
+        } message: { Text(message ?? "") }
+        .onChange(of: EditPersistence.shared.errorMessage) {
+            if editing == nil, let error = EditPersistence.shared.errorMessage {
+                message = error
+                EditPersistence.shared.errorMessage = nil
+            }
+        }
         .onDisappear { player.stop() }
         .confirmationDialog("手で調整したブロックも作り直しますか？", isPresented: $confirmingReset, titleVisibility: .visible) {
             Button("作り直す", role: .destructive) { model.resetManual(recording, service: service) }
@@ -57,8 +76,15 @@ struct BlocksView: View {
         }
     }
 
+    private func chooseSilence(_ remove: Bool) {
+        if remove { recording.silenceCuts = keepRanges(block: recording.fullRange, cuts: model.regions) }
+        recording.needsSilenceChoice = false
+        service.save()
+    }
+
     private func load() async {
-        player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName), title: recording.name)
+        player.load(url: FileLayout.source(recording.id, fileName: recording.sourceFileName), title: recording.name, scope: recording.fullRange)
+        player.setCuts(recording.playbackCuts)
         guard let regions = await model.load(recording) else { return }
         service.ensureBlocks(recording, regions: regions)
         let p = BlockService.params(recording, settings: AppSettings.current(in: modelContext))
@@ -178,7 +204,7 @@ struct BlocksView: View {
                     .listRowBackground(item.id == model.selectedId ? Color.accentColor.opacity(0.12) : nil)
                     .swipeActions {
                         if model.preview == nil {
-                            Button(item.status == .excluded ? "戻す" : "除外") { toggleExcluded(item) }
+                            Button(block(item)?.deletedFrom != nil ? "元に戻す" : "削除") { toggleExcluded(item) }
                                 .tint(item.status == .excluded ? .blue : .gray)
                         }
                     }
@@ -195,12 +221,13 @@ struct BlocksView: View {
 
     private func toggleTarget(_ item: BlockItem) {
         guard let block = block(item) else { return }
+        guard block.deletedFrom == nil else { return }
         service.setStatus(block, block.status == .selected ? .candidate : .selected)
     }
 
     private func toggleExcluded(_ item: BlockItem) {
         guard let block = block(item) else { return }
-        service.setStatus(block, block.status == .excluded ? .candidate : .excluded)
+        service.toggleDeletion(block)
     }
 
     /// 冒頭の試聴。再生中なら止める
@@ -229,6 +256,35 @@ struct BlocksView: View {
                     onClose: { model.selectedId = nil }
                 )
                 Divider()
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        Button("新規ブロック") {
+                            if let new = service.addBlock(recording, near: player.positionMs) { model.selectedId = new.id }
+                            else { message = "空き範囲がありません。既存のブロックを分割してください。" }
+                        }
+                        Button("再生位置で分割") {
+                            let ms = player.splitPosition()
+                            if let target = recording.blocks.first(where: { $0.range.contains(ms) }),
+                               service.split(target, at: ms) != nil { model.selectedId = target.id }
+                            else { message = "ブロックの両端から1秒以上離れた位置を選んでください。" }
+                        }
+                        Button(recording.outsideCuts == nil ? "ブロック以外の箇所を削除する" : "ブロック以外を元に戻す") {
+                            recording.outsideCuts = recording.outsideCuts == nil
+                                ? keepRanges(block: recording.fullRange, cuts: recording.blocks.map(\.range)) : nil
+                            service.save()
+                        }
+                        Button(recording.allBlockCuts == nil ? "ブロックを全て削除する" : "全ブロックの削除を元に戻す") {
+                            recording.allBlockCuts = recording.allBlockCuts == nil ? recording.blocks.map(\.range) : nil
+                            service.save()
+                        }
+                        Button(recording.silenceCuts == nil ? "無音部分を削除する" : "無音部分を元に戻す") {
+                            recording.silenceCuts = recording.silenceCuts == nil
+                                ? keepRanges(block: recording.fullRange, cuts: model.regions) : nil
+                            service.save()
+                        }
+                    }.buttonStyle(.bordered).disabled(transcribing)
+                }
             }
             PlayerBar(player: player, totalMs: recording.durationMs)
             if let error = player.errorMessage {
@@ -369,6 +425,8 @@ private struct BlockActionsView: View {
     let onEdit: () -> Void
     let onExport: () -> Void
     let onClose: () -> Void
+    @State private var naming = false
+    @State private var name = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -381,6 +439,20 @@ private struct BlockActionsView: View {
                         .monospacedDigit()
                 }
                 Spacer()
+                Button {
+                    name = block.title
+                    naming = true
+                } label: { Image(systemName: "pencil") }
+                .accessibilityLabel("タイトルを変更")
+                .alert("ブロックのタイトル", isPresented: $naming) {
+                    TextField("タイトル", text: $name)
+                    Button("保存") {
+                        block.title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        block.manuallyEdited = true
+                        service.save()
+                    }
+                    Button("キャンセル", role: .cancel) {}
+                }
                 Button("選択を解除", systemImage: "xmark.circle.fill", action: onClose)
                     .labelStyle(.iconOnly)
                     .font(.title3)
@@ -400,12 +472,12 @@ private struct BlockActionsView: View {
                     action("編集", "waveform", action: onEdit)
                     action("書き出し", "square.and.arrow.up", action: onExport)
                     action(block.status == .selected ? "対象から外す" : "対象にする",
-                           block.status == .selected ? "checkmark.circle.fill" : "checkmark.circle") {
+                           block.status == .selected ? "checkmark.circle.fill" : "checkmark.circle", disabled: block.deletedFrom != nil || item.locked) {
                         service.setStatus(block, block.status == .selected ? .candidate : .selected)
                     }
-                    action(block.status == .excluded ? "除外を戻す" : "除外",
+                    action(block.deletedFrom != nil ? "元に戻す" : "削除",
                            block.status == .excluded ? "arrow.uturn.backward.circle" : "nosign") {
-                        service.setStatus(block, block.status == .excluded ? .candidate : .excluded)
+                        service.toggleDeletion(block)
                     }
                     action("試聴", "play.circle") {
                         player.play(from: block.startMs, until: block.endMs)
@@ -425,7 +497,7 @@ private struct BlockActionsView: View {
     }
 
     private func canMerge(_ other: Block?) -> Bool {
-        other != nil && service.canEditRange
+        other != nil && service.canEditRange && other?.deletedFrom == nil && block.deletedFrom == nil
     }
 
     private var canSplit: Bool {
@@ -452,7 +524,12 @@ struct PlayerBar: View {
     let totalMs: Int
 
     var body: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 12) {
+            Menu("\(player.rate.formatted())倍") {
+                ForEach(PlayerModel.rates + [3, 5, 10], id: \.self) { rate in
+                    Button("\(rate.formatted())倍") { player.rate = rate }
+                }
+            }
             Button("10秒戻る", systemImage: "gobackward.10") { player.seek(to: player.positionMs - 10_000) }
             Button(player.isPlaying ? "一時停止" : "再生", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
                 player.toggle()

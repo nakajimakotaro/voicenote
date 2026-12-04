@@ -1,3 +1,4 @@
+import Domain
 import Foundation
 import SwiftData
 
@@ -24,6 +25,10 @@ final class Recording {
     /// ブロック一覧で選んだ分割パラメータ。nilなら設定の初期値を使う
     var blockGapMs: Int?
     var blockMinMs: Int?
+    var outsideCuts: [TimeRange]?
+    var allBlockCuts: [TimeRange]?
+    var silenceCuts: [TimeRange]?
+    var needsSilenceChoice: Bool?
 
     @Relationship(deleteRule: .cascade, inverse: \Block.recording)
     var blocks: [Block] = []

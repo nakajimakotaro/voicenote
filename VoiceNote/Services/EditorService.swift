@@ -57,7 +57,7 @@ struct EditorService {
     }
 
     func save() {
-        try? context.save()
+        EditPersistence.shared.save(context)
     }
 
     private func setCuts(_ after: [TimeRange], of block: Block, before: [TimeRange]) -> EditorEdit? {

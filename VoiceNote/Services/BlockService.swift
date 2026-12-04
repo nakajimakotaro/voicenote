@@ -54,6 +54,7 @@ struct BlockService {
     /// 分割パラメータでブロックを作り直す。手で操作したブロックは `keepManual` なら残す
     func regenerate(_ recording: Recording, regions: [TimeRange], gapMs: Int, minBlockMs: Int,
                     keepManual: Bool = true) {
+        guard canEditRange else { return }
         recording.blockGapMs = gapMs
         recording.blockMinMs = minBlockMs
         let fixed = Self.fixedDrafts(recording, keepManual: keepManual)
@@ -62,14 +63,38 @@ struct BlockService {
         }
         let drafts = buildBlocks(regions: regions, gapMs: gapMs, minBlockMs: minBlockMs, manual: fixed)
         for draft in drafts where !draft.manuallyEdited {
-            let block = Block(startMs: draft.range.startMs, endMs: draft.range.endMs, status: draft.status)
+            let block = Block(startMs: draft.range.startMs, endMs: draft.range.endMs, status: draft.status == .candidate ? .selected : draft.status)
             context.insert(block)
             block.recording = recording
         }
         save()
     }
 
+    func toggleDeletion(_ block: Block) {
+        guard canEditRange else { return }
+        if let prior = block.deletedFrom {
+            block.deletedFrom = nil
+            setStatus(block, BlockStatus(rawValue: prior) ?? .candidate)
+        } else {
+            block.deletedFrom = block.statusRaw
+            setStatus(block, .excluded)
+        }
+    }
+
+    func addBlock(_ recording: Recording, near ms: Int) -> Block? {
+        guard canEditRange else { return nil }
+        let gaps = uncoveredRanges(block: recording.fullRange, covered: recording.blocks.map(\.range))
+        guard let gap = gaps.first(where: { $0.endMs > ms }) ?? gaps.first else { return nil }
+        let start = gap.contains(ms) && gap.endMs - ms >= Self.minLengthMs ? ms : gap.startMs
+        let block = Block(startMs: start, endMs: min(gap.endMs, start + 30_000), status: .selected, manuallyEdited: true)
+        context.insert(block)
+        block.recording = recording
+        save()
+        return block
+    }
+
     func setStatus(_ block: Block, _ status: BlockStatus) {
+        guard canEditRange else { return }
         block.status = status
         block.manuallyEdited = true
         save()
@@ -99,16 +124,23 @@ struct BlockService {
         guard canEditRange,
               let (head, tail) = splitRange(block.range, at: ms, minLengthMs: Self.minLengthMs),
               let recording = block.recording else { return nil }
+        let original = block.range
+        block.originalStart = block.originalStart ?? original.startMs
+        block.originalEnd = block.originalEnd ?? original.endMs
+        block.editGroup = block.editGroup ?? block.id
         block.endMs = head.endMs
         block.manuallyEdited = true
         let newBlock = Block(startMs: tail.startMs, endMs: tail.endMs, status: block.status, manuallyEdited: true)
+        newBlock.title = block.title
+        newBlock.editGroup = block.editGroup
+        newBlock.originalStart = block.originalStart
+        newBlock.originalEnd = block.originalEnd
+        newBlock.deletedFrom = block.deletedFrom
         context.insert(newBlock)
         newBlock.recording = recording
         for segment in block.segments {
             if segment.startMs >= tail.startMs {
                 segment.block = newBlock
-            } else if segment.endMs > head.endMs {
-                context.delete(segment)
             }
         }
         for cut in block.cuts {
@@ -147,20 +179,12 @@ struct BlockService {
         }
         block.manuallyEdited = true
         if commit {
-            dropSegmentsOutside(block)
+            // 範囲外の結果は validSegments で隠し、再拡張に備えて保持する。
             save()
         }
     }
 
-    /// ブロックに収まらないセグメントを消す。一部だけはみ出すものも、時刻と文字が合わなくなるので消す
-    private func dropSegmentsOutside(_ block: Block) {
-        for segment in block.segments
-        where segment.startMs < block.startMs || segment.endMs > block.endMs {
-            context.delete(segment)
-        }
-    }
-
     func save() {
-        try? context.save()
+        EditPersistence.shared.save(context)
     }
 }

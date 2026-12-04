@@ -10,6 +10,7 @@ import SwiftData
 @ModelActor
 actor TranscriptionQueue {
     struct Config: Sendable {
+        var allowed: Set<UUID>
         var recordingId: UUID
         var sourceURL: URL
         var model: String
@@ -22,6 +23,7 @@ actor TranscriptionQueue {
         /// 429で全体を止めている。再開する時刻
         case rateLimited(until: Date)
         case resumed
+        case phase(String)
     }
 
     static let maxAttempts = 3
@@ -51,7 +53,7 @@ actor TranscriptionQueue {
 
     /// 採用したブロックの未完了のセグメントをすべて送る。401なら `OpenAIClient.Failure.unauthorized` を投げて全体を止める
     func run(_ config: Config, events: @escaping @Sendable (Event) -> Void) async throws {
-        remainingBlocks = pendingBlocks(config.recordingId)
+        remainingBlocks = try pendingBlocks(config.recordingId)
         try await withThrowingTaskGroup(of: Void.self) { group in
             for _ in 0 ..< min(config.workers, remainingBlocks.count) {
                 group.addTask {
@@ -69,19 +71,19 @@ actor TranscriptionQueue {
         remainingBlocks.isEmpty ? nil : remainingBlocks.removeFirst()
     }
 
-    private func pendingBlocks(_ recordingId: UUID) -> [UUID] {
+    private func pendingBlocks(_ recordingId: UUID) throws -> [UUID] {
         let selected = BlockStatus.selected.rawValue
         let descriptor = FetchDescriptor<Block>(
             predicate: #Predicate { $0.recording?.id == recordingId && $0.statusRaw == selected },
             sortBy: [SortDescriptor(\.startMs)]
         )
-        let blocks = (try? modelContext.fetch(descriptor)) ?? []
+        let blocks = try modelContext.fetch(descriptor)
         return blocks.filter { $0.segments.contains { $0.state == .pending } }.map(\.id)
     }
 
     private func transcribeBlock(_ blockId: UUID, config: Config, events: @escaping @Sendable (Event) -> Void) async throws {
-        guard let block = fetchBlock(blockId) else { return }
-        let segments = block.segments.sorted { $0.startMs < $1.startMs }
+        guard let block = try fetchBlock(blockId) else { return }
+        let segments = block.segments.filter { config.allowed.contains($0.id) }.sorted { $0.startMs < $1.startMs }
         var previousText: String?
         for segment in segments {
             switch segment.state {
@@ -102,48 +104,63 @@ actor TranscriptionQueue {
                             events: @escaping @Sendable (Event) -> Void) async throws -> Bool {
         let audio = FileLayout.tmpDir.appendingPathComponent("send-\(segment.id.uuidString).mp3")
         defer { try? FileManager.default.removeItem(at: audio) }
+        var rateLimitAttempts = 0
         while true {
             try await waitWhilePaused(events: events)
             segment.state = .sending
-            save()
+            try modelContext.save()
             do {
                 try FileLayout.ensureDirectory(FileLayout.tmpDir)
-                _ = try await renderMp3(input: config.sourceURL, ranges: [segment.range], output: audio,
+                events(.phase("編集済み音声を生成中"))
+                let rendered = try await renderMp3(input: config.sourceURL, ranges: [segment.range], output: audio,
                                         sampleRate: Self.sendSampleRate, kbps: Self.sendKbps, fadeMs: 10)
+                guard rendered.durationMs > 0 && rendered.bytes > 0 else {
+                    throw AudioIOError.unreadable("送信する音声を読み出せませんでした")
+                }
+                events(.phase("音声を送信・文字起こし結果を待機中"))
                 let text = try await config.client.transcribe(.init(
                     audio: audio, model: config.model, language: config.language,
                     prompt: prompt.map { String($0.suffix(Self.promptChars)) }
                 ))
+                events(.phase("文字起こし結果を保存中"))
                 segment.text = text
                 segment.editedText = nil
                 segment.model = config.model
                 segment.state = .done
-                save()
+                try modelContext.save()
                 return true
             } catch is CancellationError {
                 segment.state = .pending
-                save()
+                try modelContext.save()
                 throw CancellationError()
             } catch OpenAIClient.Failure.unauthorized {
                 segment.state = .pending
-                save()
+                try modelContext.save()
                 throw OpenAIClient.Failure.unauthorized
             } catch OpenAIClient.Failure.rateLimited(let retryAfter) {
                 // 回数には数えず、全体を止めてから同じセグメントを送り直す
                 segment.state = .pending
-                save()
+                try modelContext.save()
+                rateLimitAttempts += 1
+                if rateLimitAttempts >= Self.maxAttempts {
+                    segment.failureReason = "APIの利用制限が続いています。時間をおいて再試行してください"
+                    segment.state = .failed
+                    try modelContext.save()
+                    return false
+                }
                 pause(for: retryAfter ?? Self.defaultRateLimitWait, events: events)
             } catch {
                 segment.attempts += 1
                 let retryable: Bool
                 if case OpenAIClient.Failure.rejected = error { retryable = false } else { retryable = true }
                 guard retryable, segment.attempts < Self.maxAttempts else {
+                    segment.failureReason = error.localizedDescription
                     segment.state = .failed
-                    save()
+                    try modelContext.save()
                     return false
                 }
                 segment.state = .pending
-                save()
+                try modelContext.save()
                 // 2秒、4秒、8秒…と間隔を空ける
                 try await Task.sleep(for: .seconds(1 << segment.attempts))
             }
@@ -169,11 +186,8 @@ actor TranscriptionQueue {
         }
     }
 
-    private func fetchBlock(_ id: UUID) -> Block? {
-        try? modelContext.fetch(FetchDescriptor<Block>(predicate: #Predicate { $0.id == id })).first
+    private func fetchBlock(_ id: UUID) throws -> Block? {
+        try modelContext.fetch(FetchDescriptor<Block>(predicate: #Predicate { $0.id == id })).first
     }
 
-    private func save() {
-        try? modelContext.save()
-    }
 }
