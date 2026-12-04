@@ -225,19 +225,15 @@ private struct BlockEditorDetail: View {
             )
             .frame(height: 110)
             HStack {
-                Toggle(isOn: Binding(
-                    get: { model.selection != nil },
-                    set: { on in
-                        if on {
-                            model.beginRangeSelection()
-                        } else {
-                            model.selection = nil
-                        }
+                Button {
+                    if isClipRangeSelected {
+                        model.selection = nil
+                    } else {
+                        model.beginRangeSelection()
                     }
-                )) {
-                    Label(model.selection == nil ? "切り抜き範囲を選ぶ" : "範囲選択を解除", systemImage: "selection.pin.in.out")
+                } label: {
+                    Label(isClipRangeSelected ? "範囲選択を解除" : "切り抜き範囲を選ぶ", systemImage: "selection.pin.in.out")
                 }
-                .toggleStyle(.button)
                 Spacer()
                 if model.isZoomed {
                     Button("全体を表示", systemImage: "arrow.down.right.and.arrow.up.left") { model.showWholeBlock() }
@@ -249,6 +245,11 @@ private struct BlockEditorDetail: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
+    }
+
+    private var isClipRangeSelected: Bool {
+        if case .range = model.selection { return true }
+        return false
     }
 
     /// タップした位置から再生する。選択中でなくカットの上なら、そのカットを選ぶ
@@ -389,7 +390,7 @@ private struct BlockEditorDetail: View {
         let range = selection.range
         let segment: Segment? = if case .segment(let id, _) = selection { segments.first { $0.id == id } } else { nil }
         let fullyCut = visibility(of: range, cuts: cuts) == .hidden
-        let touchesCut = cuts.contains { $0.overlaps(range) }
+        let touchesLocalCut = block.cuts.contains { $0.range.overlaps(range) }
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -408,8 +409,8 @@ private struct BlockEditorDetail: View {
             }
             HStack(spacing: 4) {
                 action("試聴", "play.circle", disabled: fullyCut) { play(range) }
-                action("カット", "scissors", disabled: fullyCut) { addCut(range) }
-                action("カットを戻す", "arrow.uturn.backward.circle", disabled: !touchesCut) { removeCut(range) }
+                action("カット", "scissors", disabled: fullyCut || !canSplit) { addCut(range) }
+                action("カットを戻す", "arrow.uturn.backward.circle", disabled: !touchesLocalCut || !canSplit) { removeCut(range) }
                 action("切り抜き共有", "square.and.arrow.up", disabled: fullyCut || isClipping) {
                     startClipShare(range, cuts: cuts)
                 }
