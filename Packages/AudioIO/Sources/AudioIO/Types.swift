@@ -44,8 +44,16 @@ public struct AnalysisProgress: Sendable, Hashable {
     }
 }
 
-public enum AudioIOError: Error, Equatable {
+public enum AudioIOError: LocalizedError, Equatable {
     case noAudioTrack
     case unreadable(String)
     case encoder(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noAudioTrack: "音声トラックがありません"
+        case .unreadable(let reason): "音声を読み出せませんでした：\(reason)"
+        case .encoder(let reason): "MP3を生成できませんでした：\(reason)"
+        }
+    }
 }

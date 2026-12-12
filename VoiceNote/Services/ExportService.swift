@@ -4,7 +4,7 @@ import Foundation
 import SwiftData
 
 /// 書き出し。txtとカットを適用したmp3を一時フォルダ（tmp/work/export/）に作り、共有シートに渡すURLを返す。
-/// 前回の書き出しは始める前に消す。時刻はtxtもmp3もカット後の時間で揃える
+/// 書き出しごとに作業フォルダを分ける。時刻はtxtもmp3もカット後の時間で揃える
 @MainActor
 struct ExportService {
     enum Kind: String, CaseIterable, Identifiable {
@@ -45,10 +45,11 @@ struct ExportService {
     }
 
     enum ClipError: LocalizedError {
-        case emptyRange
+        case emptyRange, missingText
 
         var errorDescription: String? {
             switch self {
+            case .missingText: "文字起こし結果がありません。対象を選び、文字起こしを実行してください"
             case .emptyRange: "選択した範囲はすべてカットされています"
             }
         }
@@ -67,10 +68,11 @@ struct ExportService {
         let ranges = keepRanges(block: range, cuts: cuts)
         guard !ranges.isEmpty else { throw ClipError.emptyRange }
         let source = FileLayout.source(recording.id, fileName: recording.sourceFileName)
-        try FileLayout.resetExportDir()
+        let directory = FileLayout.exportDir.appendingPathComponent(UUID().uuidString)
+        try FileLayout.ensureDirectory(directory)
         let name = clipExportName(blockTitle: BlockService.displayTitle(block), range: range, blockStartMs: block.startMs)
         let fileName = exportFileName(recordedAt: recording.createdAt, name: name, ext: "mp3")
-        let output = FileLayout.exportDir.appendingPathComponent(fileName)
+        let output = directory.appendingPathComponent(fileName)
         onProgress(0)
         _ = try await renderMp3(input: source, ranges: ranges, output: output,
                                 sampleRate: Self.mp3SampleRate, kbps: mp3Kbps, fadeMs: Self.fadeMs) { doneMs, totalMs in
@@ -83,16 +85,25 @@ struct ExportService {
 
     /// - Parameter onProgress: mp3を1つ作り終えるごとに（作り終えた数, 全体の数）で呼ぶ
     func export(_ request: Request, onProgress: (Int, Int) -> Void) async throws -> Output {
+        try Task.checkCancellation()
         let recording = request.recording
-        let blocks = request.blocks.map(snapshot)
+        let blocks = try request.blocks.filter { $0.deletedFrom == nil }.map(snapshot)
+        if request.kind.includesTxt && !blocks.contains(where: { $0.segments.contains { $0.text != nil } }) {
+            throw ClipError.missingText
+        }
         let source = FileLayout.source(recording.id, fileName: recording.sourceFileName)
-        try FileLayout.resetExportDir()
+        let directory = FileLayout.exportDir.appendingPathComponent(UUID().uuidString)
+        try FileLayout.ensureDirectory(directory)
+        var finished = false
+        defer {
+            if !finished { try? FileManager.default.removeItem(at: directory) }
+        }
 
         var taken: Set<String> = []
         func url(name: String, ext: String) -> URL {
             let fileName = exportFileName(recordedAt: recording.createdAt, name: name, ext: ext, taken: taken)
             taken.insert(fileName)
-            return FileLayout.exportDir.appendingPathComponent(fileName)
+            return directory.appendingPathComponent(fileName)
         }
 
         var files: [URL] = []
@@ -100,10 +111,11 @@ struct ExportService {
         if request.kind.includesTxt {
             let groups = request.combineTxt && blocks.count > 1 ? [blocks] : blocks.map { [$0] }
             for group in groups {
+                try Task.checkCancellation()
                 let txt = formatTxt(TxtInput(recordingName: recording.name, recordedAt: recording.createdAt,
                                              blocks: group))
                 let file = url(name: group.count == 1 ? group[0].title : recording.name, ext: "txt")
-                try Data(txt.utf8).write(to: file)
+                try Data(txt.utf8).write(to: file, options: .atomic)
                 files.append(file)
                 texts.append(txt)
             }
@@ -123,24 +135,25 @@ struct ExportService {
                 onProgress(i + 1, targets.count)
             }
         }
+        finished = !files.isEmpty
         return Output(files: files, singleTxt: texts.count == 1 ? texts[0] : nil, skippedMp3: skipped)
     }
 
     /// txtとmp3に使う値を取り出す。文字起こしは別のコンテキストで保存されるので、関連ではなく取得し直す
-    private func snapshot(_ block: Block) -> TxtBlock {
+    private func snapshot(_ block: Block) throws -> TxtBlock {
         let id = block.id
-        let segments = (try? context.fetch(FetchDescriptor<Segment>(
+        let segments = try context.fetch(FetchDescriptor<Segment>(
             predicate: #Predicate { segment in
                 if let block = segment.block { return block.id == id } else { return false }
             },
             sortBy: [SortDescriptor(\.startMs)]
-        ))) ?? []
+        ))
         return TxtBlock(
             title: BlockService.displayTitle(block),
             range: block.range,
-            cuts: EditorService.cutRanges(block),
+            cuts: block.effectiveCuts,
             memo: block.memo,
-            segments: segments.map { TxtSegment(range: $0.range, text: $0.state == .done ? $0.displayText : nil) }
+            segments: block.validSegments(segments).map { TxtSegment(range: $0.range, text: $0.state == .done ? $0.displayText : nil) }
         )
     }
 }

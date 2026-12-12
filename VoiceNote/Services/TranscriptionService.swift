@@ -18,6 +18,7 @@ final class TranscriptionService {
     }
 
     /// 実行中の録音
+    private(set) var stage = ""
     private(set) var runningId: UUID?
     /// 最後に止まった理由（録音ごと）。次に開始したら消える
     private(set) var stops: [UUID: Stop] = [:]
@@ -29,6 +30,7 @@ final class TranscriptionService {
 
     private let container: ModelContainer
     private var context: ModelContext { container.mainContext }
+    private var preparingCancelled = false
     private var worker: Task<Stop?, Never>?
     /// 終わったあとの後始末まで含めたTask
     private var task: Task<Void, Never>?
@@ -54,14 +56,15 @@ final class TranscriptionService {
     func prepareSegments(_ recording: Recording) async throws {
         let targets = recording.blocks.compactMap { block -> (Block, [TimeRange])? in
             guard block.status == .selected else { return nil }
-            let gaps = uncoveredRanges(block: block.range, covered: block.segments.map(\.range))
+            let valid = block.validSegments(block.segments)
+            let gaps = block.missingAudio(covered: valid.map(\.range))
             return gaps.isEmpty ? nil : (block, gaps)
         }
         guard !targets.isEmpty else { return }
         let id = recording.id
         let gapLists = targets.map(\.1)
-        let segmentRanges = try await Task.detached {
-            let regions = try readRegions(from: FileLayout.regions(id))
+        let segmentRanges = await Task.detached {
+            let regions = (try? readRegions(from: FileLayout.regions(id))) ?? []
             let peaks = try? PeakFile(url: FileLayout.peaks50(id))
             return gapLists.map { gaps in
                 gaps.flatMap { gap in
@@ -72,7 +75,7 @@ final class TranscriptionService {
         }.value
         for ((block, _), segments) in zip(targets, segmentRanges) {
             // 待っているあいだに覆われた部分には作らない
-            let covered = block.segments.map(\.range)
+            let covered = block.validSegments(block.segments).map(\.range)
             for range in segments where !covered.contains(where: { $0.overlaps(range) }) {
                 let segment = Segment(startMs: range.startMs, endMs: range.endMs)
                 context.insert(segment)
@@ -105,30 +108,53 @@ final class TranscriptionService {
             stops[recording.id] = .error("APIキーを読み出せませんでした")
             return
         }
+        preparingCancelled = false
+        runningId = recording.id
+        stage = "編集済み音声の範囲を準備中"
         do {
             try await prepareSegments(recording)
         } catch {
-            stops[recording.id] = .error("解析結果を読み込めませんでした")
+            runningId = nil
+            stops[recording.id] = .error("送信準備に失敗しました：\(error.localizedDescription)")
             return
         }
 
-        let settings = AppSettings.current(in: context)
+        if preparingCancelled {
+            runningId = nil
+            return
+        }
         let id = recording.id
+        let targets = BlockService.sorted(recording).filter { $0.status == .selected && $0.deletedFrom == nil }.map {
+            ($0.id, $0.validSegments($0.segments))
+        }
+        let pending = targets.filter { _, segments in
+            segments.contains { $0.state == .pending || $0.state == .sending }
+        }
+        guard !pending.isEmpty else {
+            runningId = nil
+            stops[id] = .error("送信できる未処理の音声がありません。対象ブロックと削除範囲を確認してください")
+            return
+        }
+        let settings = AppSettings.current(in: context)
         let config = TranscriptionQueue.Config(
-            recordingId: id,
+            blocks: pending.map(\.0),
+            allowed: Set(pending.flatMap(\.1).map(\.id)),
             sourceURL: FileLayout.source(id, fileName: recording.sourceFileName),
             model: AppSettings.transcriptionModel,
             language: settings.language,
             client: OpenAIClient(apiKey: apiKey, workDir: FileLayout.tmpDir)
         )
-        runningId = id
+        stage = "音声の生成・送信中"
         IdleTimer.set(.transcription, active: true)
         let container = container
         // キューはメインスレッドの外で作る。止めるときはこのTaskをキャンセルする
         let worker = Task.detached { () async -> Stop? in
             do {
                 try await TranscriptionQueue(modelContainer: container).run(config) { event in
-                    Task { @MainActor [weak self] in self?.handle(event) }
+                    Task { @MainActor [weak self] in
+                        guard self?.runningId == id else { return }
+                        self?.handle(event)
+                    }
                 }
                 return nil
             } catch is CancellationError {
@@ -136,7 +162,7 @@ final class TranscriptionService {
             } catch OpenAIClient.Failure.unauthorized {
                 return .unauthorized
             } catch {
-                return .error("文字起こしを続けられませんでした")
+                return .error("文字起こしを続けられませんでした：\(error.localizedDescription)")
             }
         }
         self.worker = worker
@@ -153,24 +179,30 @@ final class TranscriptionService {
     /// 設定画面から戻ったときに呼ぶ。キーが保存されていれば、キーが理由で止まった表示を消す
     func clearKeyStops() {
         guard let key = try? keychain.read(), !key.isEmpty else { return }
-        stops = stops.filter { $0.value != .missingKey && $0.value != .unauthorized }
+        stops = stops.filter { $0.value != .missingKey }
     }
 
     /// 止める。送信中のセグメントは未送信に戻る
     func stop() async {
+        preparingCancelled = true
         worker?.cancel()
         await task?.value
     }
 
     /// 失敗したセグメントを未送信に戻して、もう一度実行する
     func retryFailed(_ recording: Recording) async {
-        for block in recording.blocks {
-            for segment in block.segments where segment.state == .failed {
+        guard runningId == nil else { return }
+        for block in recording.blocks where block.status == .selected && block.deletedFrom == nil {
+            for segment in block.validSegments(block.segments) where segment.state == .failed {
                 segment.state = .pending
                 segment.attempts = 0
+                segment.failureReason = nil
             }
         }
-        try? context.save()
+        do { try context.save() } catch {
+            stops[recording.id] = .error("再試行を保存できませんでした：\(error.localizedDescription)")
+            return
+        }
         await start(recording)
     }
 
@@ -178,6 +210,7 @@ final class TranscriptionService {
         switch event {
         case .rateLimited(let until): rateLimitedUntil = until
         case .resumed: rateLimitedUntil = nil
+        case .phase(let message): stage = message
         }
     }
 

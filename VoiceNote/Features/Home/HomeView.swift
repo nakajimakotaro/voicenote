@@ -7,6 +7,8 @@ struct HomeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(AnalysisService.self) private var analysis
     @Query(sort: \Recording.createdAt, order: .reverse) private var recordings: [Recording]
+    @Environment(TranscriptionService.self) private var transcription
+    @State private var path: [UUID] = []
     @State private var showingSettings = false
     @State private var showingImporter = false
     @State private var importing = false
@@ -16,7 +18,7 @@ struct HomeView: View {
     @State private var deleting: Recording?
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
                 if recordings.isEmpty {
                     ContentUnavailableView {
@@ -112,14 +114,17 @@ struct HomeView: View {
         importing = true
         defer { importing = false }
         var errors: [String] = []
+        var firstId: UUID?
         for url in urls {
             do {
                 let recording = try await importer.importPicked(url)
+                firstId = firstId ?? recording.id
                 analysis.enqueue(recording.id)
             } catch {
                 errors.append(error.localizedDescription)
             }
         }
+        if let firstId { path = [firstId] }
         importErrors = errors
     }
 
@@ -149,6 +154,7 @@ struct HomeView: View {
 
     private func delete(_ recording: Recording) async {
         let id = recording.id
+        if transcription.runningId == id { await transcription.stop() }
         await analysis.cancel(id)
         try? FileLayout.removeRecordingFiles(id)
         modelContext.delete(recording)

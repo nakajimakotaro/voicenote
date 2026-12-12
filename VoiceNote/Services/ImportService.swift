@@ -86,8 +86,15 @@ struct ImportService {
             durationMs: info.durationMs,
             createdAt: info.recordedAt ?? modifiedAt ?? .now
         )
+        recording.needsSilenceChoice = true
         context.insert(recording)
-        try context.save()
+        do {
+            try context.save()
+        } catch {
+            context.delete(recording)
+            try? FileLayout.removeRecordingFiles(id)
+            throw error
+        }
         return recording
     }
 

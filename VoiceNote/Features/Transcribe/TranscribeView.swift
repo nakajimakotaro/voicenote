@@ -31,8 +31,15 @@ struct TranscribeView: View {
                                         settings: AppSettings.current(in: modelContext))
         List {
             estimateSection(summary)
+            Section("文字起こし対象を選ぶ") {
+                ForEach(BlockService.sorted(recording).filter { $0.deletedFrom == nil }) { block in
+                    Toggle(BlockService.displayTitle(block), isOn: Binding(get: { block.status == .selected }, set: {
+                        BlockService(context: modelContext).setStatus(block, $0 ? .selected : .candidate)
+                    }))
+                }
+            }.disabled(transcription.runningId != nil)
             controlSection(summary)
-            Section("ブロック") {
+            Section("文字起こし結果") {
                 if summary.blocks.isEmpty {
                     Text("ブロック一覧で文字起こしするブロックにチェックを付けてください")
                         .foregroundStyle(.secondary)
@@ -69,6 +76,7 @@ struct TranscribeView: View {
         Section {
             if isRunning {
                 VStack(alignment: .leading, spacing: 6) {
+                    Text(transcription.stage)
                     ProgressView(value: Double(summary.doneCount), total: Double(max(1, summary.totalCount)))
                     Text("\(summary.doneCount) / \(summary.totalCount) セグメント")
                         .font(.subheadline)
@@ -94,6 +102,9 @@ struct TranscribeView: View {
                         .foregroundStyle(.secondary)
                 }
                 if summary.failedCount > 0 {
+                    if let failed = summary.blocks.filter { $0.block.status == .selected }.flatMap(\.segments).first(where: { $0.state == .failed }) {
+                        Text(failed.failureReason ?? "文字起こしに失敗しました").foregroundStyle(.red)
+                    }
                     Button("失敗した\(summary.failedCount)件を再試行", systemImage: "arrow.clockwise") {
                         Task { await transcription.retryFailed(recording) }
                     }
@@ -155,10 +166,10 @@ struct TranscribeSummary {
         var rows: [BlockRow] = []
         var pendingMs = 0
         for (i, block) in BlockService.sorted(recording).enumerated() {
-            let segs = byBlock[block.id] ?? []
-            guard block.status == .selected || !segs.isEmpty else { continue }
+            let segs = block.validSegments(byBlock[block.id] ?? [])
+            guard block.deletedFrom == nil, block.status == .selected || !segs.isEmpty else { continue }
             let uncoveredMs = block.status == .selected
-                ? uncoveredRanges(block: block.range, covered: segs.map(\.range)).map(\.durationMs).reduce(0, +)
+                ? block.missingAudio(covered: segs.map(\.range)).map(\.durationMs).reduce(0, +)
                 : 0
             if block.status == .selected {
                 pendingMs += uncoveredMs
@@ -174,7 +185,7 @@ struct TranscribeSummary {
     var usd: Double { estimateUsd(totalMs: pendingMs, pricePerMinUsd: pricePerMinUsd) }
     var totalCount: Int { blocks.map(\.segments.count).reduce(0, +) }
     var doneCount: Int { blocks.map(\.doneCount).reduce(0, +) }
-    var failedCount: Int { blocks.map(\.failedCount).reduce(0, +) }
+    var failedCount: Int { blocks.filter { $0.block.status == .selected }.map(\.failedCount).reduce(0, +) }
 }
 
 private struct BlockProgressRow: View {
@@ -240,7 +251,7 @@ private struct SegmentTextRow: View {
                     .font(.subheadline)
                     .foregroundStyle(segment.displayText.isEmpty ? .secondary : .primary)
             case .failed:
-                Text("失敗しました").font(.subheadline).foregroundStyle(.red)
+                Text(segment.failureReason ?? "失敗しました").font(.subheadline).foregroundStyle(.red)
             case .sending:
                 Text("送信中…").font(.subheadline).foregroundStyle(.secondary)
             case .pending:

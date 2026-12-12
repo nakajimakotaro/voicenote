@@ -22,6 +22,7 @@ final class Segment {
     var stateRaw: String
     /// 文字起こしに使ったモデル名
     var model: String?
+    var failureReason: String?
     var attempts: Int
 
     var state: SegmentState {
