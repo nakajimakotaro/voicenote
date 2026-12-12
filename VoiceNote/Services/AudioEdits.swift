@@ -33,8 +33,12 @@ import Foundation
         let eligible = segments.filter { segment in
             range.intersection(segment.range) == segment.range && visibility(of: segment.range, cuts: cuts) == .full
         }.sorted {
-            if $0.startMs == $1.startMs { return $0.endMs > $1.endMs }
-            return $0.startMs < $1.startMs
+            if $0.startMs != $1.startMs { return $0.startMs < $1.startMs }
+            if $0.endMs != $1.endMs { return $0.endMs > $1.endMs }
+            // 分割の取り消しで同じ範囲のセグメントが戻った場合は、保存済みの本文を優先する。
+            if ($0.state == .done) != ($1.state == .done) { return $0.state == .done }
+            if ($0.editedText != nil) != ($1.editedText != nil) { return $0.editedText != nil }
+            return $0.id.uuidString < $1.id.uuidString
         }
         var result: [Segment] = []
         for segment in eligible where segment.startMs >= (result.last?.endMs ?? range.startMs) {
