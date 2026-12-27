@@ -16,6 +16,8 @@ struct ExportView: View {
     @State private var phase: Phase = .idle
     @State private var task: Task<Void, Never>?
     @State private var copied = false
+    @State private var saveFiles: ExportFiles?
+    @State private var saved = false
 
     enum Phase {
         case idle
@@ -36,7 +38,7 @@ struct ExportView: View {
             }
         }, sort: \.startMs)
         _selectedIds = State(initialValue: blockIds ?? Set(recording.blocks.filter { block in
-            block.segments.contains { $0.state == .done }
+            block.deletedFrom == nil && (block.status == .selected || block.segments.contains { $0.state == .done })
         }.map(\.id)))
     }
 
@@ -55,6 +57,12 @@ struct ExportView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("閉じる") { dismiss() }
                 }
+            }
+        }
+        .sheet(item: $saveFiles) { files in
+            FileDestinationPicker(files: files.urls) {
+                saveFiles = nil
+                saved = true
             }
         }
         .onChange(of: selectedIds) { reset() }
@@ -80,10 +88,10 @@ struct ExportView: View {
     private var rows: [Row] {
         let byBlock = Dictionary(grouping: segments) { $0.block?.id }
         return BlockService.sorted(recording).enumerated().compactMap { i, block in
-            let segs = byBlock[block.id] ?? []
-            guard block.status != .excluded || !segs.isEmpty else { return nil }
+            let segs = block.validSegments(byBlock[block.id] ?? [])
+            guard block.deletedFrom == nil else { return nil }
             return Row(block: block, title: block.title.isEmpty ? "ブロック \(i + 1)" : block.title,
-                       editedMs: editedDurationMs(block: block.range, cuts: EditorService.cutRanges(block)),
+                       editedMs: editedDurationMs(block: block.range, cuts: block.effectiveCuts),
                        segments: segs)
         }
     }
@@ -158,6 +166,10 @@ struct ExportView: View {
         Section {
             switch phase {
             case .idle, .failed:
+                if kind.includesTxt {
+                    NavigationLink("文字起こしの実行・結果を確認") { TranscribeView(recording: recording) }
+                }
+                if selected.isEmpty { Text("書き出すブロックを選んでください") }
                 Button("書き出す", systemImage: "doc.badge.arrow.up") { start(selected) }
                     .disabled(selected.isEmpty)
                 if case .failed(let message) = phase {
@@ -166,7 +178,7 @@ struct ExportView: View {
             case .working(let done, let total):
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: Double(done), total: Double(max(1, total)))
-                    Text(total > 0 ? "mp3を作成中 \(done) / \(total)" : "作成中…")
+                    Text(total > 0 ? "MP3を作成中 \(done) / \(total)" : kind.includesTxt ? "TXTを作成中…" : "音声範囲を準備中…")
                         .font(.subheadline)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -199,6 +211,11 @@ struct ExportView: View {
                 .foregroundStyle(.secondary)
         }
         if !output.files.isEmpty {
+            Button("ファイルに保存", systemImage: "folder") {
+                saved = false
+                saveFiles = ExportFiles(urls: output.files)
+            }
+            if saved { Label("ファイルに保存しました", systemImage: "checkmark.circle") }
             ShareLink(items: output.files) {
                 Label("共有", systemImage: "square.and.arrow.up")
             }
@@ -215,6 +232,7 @@ struct ExportView: View {
         guard !isWorking else { return }
         phase = .idle
         copied = false
+        saved = false
     }
 
     private func start(_ selected: [Row]) {
@@ -231,6 +249,7 @@ struct ExportView: View {
         IdleTimer.set(.export, active: true)
         task = Task {
             defer { IdleTimer.set(.export, active: false) }
+            await Task.yield()
             do {
                 let output = try await service.export(request) { done, total in
                     phase = .working(done: done, total: total)
@@ -274,5 +293,36 @@ private struct BlockExportRow: View {
         if row.segments.isEmpty { return "未文字起こし" }
         if row.unfinishedCount == 0 { return "文字起こし済み" }
         return "文字起こし \(row.doneCount)/\(row.segments.count)"
+    }
+}
+
+private struct ExportFiles: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
+
+private struct FileDestinationPicker: UIViewControllerRepresentable {
+    let files: [URL]
+    let onSave: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSave: onSave) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: files, asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onSave: () -> Void
+
+        init(onSave: @escaping () -> Void) { self.onSave = onSave }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if !urls.isEmpty { onSave() }
+        }
     }
 }

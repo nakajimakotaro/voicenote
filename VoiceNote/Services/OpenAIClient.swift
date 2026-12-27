@@ -4,15 +4,26 @@ import Foundation
 /// multipartの本文はファイルに書き、`URLSession.upload(for:fromFile:)` で送る。
 /// APIキーはリクエストのヘッダーにだけ入れ、エラーやログには出さない
 struct OpenAIClient: Sendable {
-    enum Failure: Error, Equatable {
+    enum Failure: LocalizedError, Equatable {
         /// 401。APIキーが無効
         case unauthorized
+        case insufficientQuota
         /// 429。`Retry-After` があればその秒数
         case rateLimited(retryAfter: Duration?)
         /// 再試行してよいエラー（5xx、通信エラー、想定外の応答）。表示用の短い説明
         case retryable(String)
         /// 再試行しても直らないエラー（400など）
         case rejected(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .unauthorized: "APIキーの認証に失敗しました"
+            case .insufficientQuota: "APIの利用枠と請求設定を確認してください"
+            case .rateLimited: "APIの利用制限に達しました"
+            case .retryable(let reason): reason
+            case .rejected(let code): "APIが送信を拒否しました（HTTP \(code)）"
+            }
+        }
     }
 
     struct Request: Sendable {
@@ -35,8 +46,8 @@ struct OpenAIClient: Sendable {
     func transcribe(_ request: Request) async throws -> String {
         let boundary = "Boundary-\(UUID().uuidString)"
         let body = workDir.appendingPathComponent("body-\(UUID().uuidString).multipart")
-        try Self.writeMultipart(request, boundary: boundary, to: body)
         defer { try? FileManager.default.removeItem(at: body) }
+        try Self.writeMultipart(request, boundary: boundary, to: body)
 
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
@@ -63,7 +74,12 @@ struct OpenAIClient: Sendable {
         case 401:
             throw Failure.unauthorized
         case 429:
+            if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data),
+               envelope.error.code == "insufficient_quota" {
+                throw Failure.insufficientQuota
+            }
             let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+                .flatMap { $0.isFinite && $0 >= 0 ? min($0, 120) : nil }
             throw Failure.rateLimited(retryAfter: seconds.map { .milliseconds(Int($0 * 1000)) })
         case 408, 409, 500...:
             throw Failure.retryable("サーバーエラー（\(http.statusCode)）")
@@ -71,6 +87,11 @@ struct OpenAIClient: Sendable {
             // 本文にはキーの一部が含まれることがあるので表示しない
             throw Failure.rejected(http.statusCode)
         }
+    }
+
+    private struct ErrorEnvelope: Decodable {
+        struct Detail: Decodable { let code: String? }
+        let error: Detail
     }
 
     private struct Response: Decodable {
@@ -87,7 +108,9 @@ struct OpenAIClient: Sendable {
             try out.write(contentsOf: Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
         }
         try field("model", request.model)
-        try field("languages[]", request.language)
+        if !request.language.isEmpty {
+            try field(request.model == "gpt-transcribe" ? "languages[]" : "language", request.language)
+        }
         try field("response_format", "json")
         if let prompt = request.prompt, !prompt.isEmpty {
             try field("prompt", prompt)

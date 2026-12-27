@@ -59,3 +59,28 @@ func subtract(_ holes: [TimeRange], from range: TimeRange) -> [TimeRange] {
     if start < range.endMs { result.append(TimeRange(startMs: start, endMs: range.endMs)) }
     return result
 }
+
+/// 編集後の時刻を元音声へ戻す。つなぎ目では次の再生可能なサンプルに進む。
+public func sourcePosition(forEditedMs elapsed: Int, block: TimeRange, cuts: [TimeRange]) -> Int {
+    var source = block.startMs + max(0, elapsed)
+    for cut in cuts {
+        if source < cut.startMs { break }
+        source += cut.durationMs
+    }
+    return min(source, block.endMs)
+}
+
+/// 元の編集範囲のうち、現在どのブロックにも属さない部分。複数回分割しても
+/// 同じ元範囲は一度だけ扱い、新しいブロックで再利用した部分は残す。
+public func trimmedGaps(originals: [TimeRange], occupied: [TimeRange], recording: TimeRange) -> [TimeRange] {
+    guard !originals.isEmpty else { return [] }
+    let groups = normalizeCuts(block: recording, cuts: originals)
+    let gaps = uncoveredRanges(block: recording, covered: occupied)
+    var result: [TimeRange] = []
+    var group = 0, gap = 0
+    while group < groups.count && gap < gaps.count {
+        if let part = groups[group].intersection(gaps[gap]) { result.append(part) }
+        if groups[group].endMs < gaps[gap].endMs { group += 1 } else { gap += 1 }
+    }
+    return result
+}

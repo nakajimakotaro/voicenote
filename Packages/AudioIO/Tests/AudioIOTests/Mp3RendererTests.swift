@@ -66,6 +66,8 @@ struct Mp3RendererTests {
     /// デコードの待ちでSwift Concurrencyのスレッドを塞ぐと、CPUコア数以上を同時に動かしたときに止まる。
     /// 戻ってしまうとこのテストは終わらなくなる
     @Test func manyConcurrentRendersFinish() async throws {
+        let wav = try makeSineWav(seconds: 2, sampleRate: 48_000, channels: 2)
+        defer { try? FileManager.default.removeItem(at: wav) }
         let count = ProcessInfo.processInfo.activeProcessorCount * 2
         let outs = (0..<count).map { _ in tmpMp3() }
         defer { outs.forEach { try? FileManager.default.removeItem(at: $0) } }
@@ -73,7 +75,7 @@ struct Mp3RendererTests {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for out in outs {
                 group.addTask {
-                    _ = try await renderMp3(input: speechURL, ranges: [speechA], output: out,
+                    _ = try await renderMp3(input: wav, ranges: [TimeRange(startMs: 100, endMs: 1_500)], output: out,
                                             sampleRate: 16_000, kbps: 48, fadeMs: 20)
                 }
             }

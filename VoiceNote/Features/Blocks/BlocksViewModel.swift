@@ -12,6 +12,7 @@ struct BlockItem: Identifiable, Hashable {
     let status: BlockStatus
     let title: String
     let manuallyEdited: Bool
+    let deleted: Bool
     /// 文字起こしの実行中で、範囲を変えられない
     let locked: Bool
 
@@ -127,12 +128,12 @@ final class BlocksViewModel {
         if let preview {
             return preview.enumerated().map { i, draft in
                 BlockItem(id: UUID(), number: i + 1, range: draft.range, status: draft.status, title: "",
-                          manuallyEdited: draft.manuallyEdited, locked: false)
+                          manuallyEdited: draft.manuallyEdited, deleted: false, locked: false)
             }
         }
         return BlockService.sorted(recording).enumerated().map { i, block in
             BlockItem(id: block.id, number: i + 1, range: block.range, status: block.status, title: block.title,
-                      manuallyEdited: block.manuallyEdited, locked: transcribing)
+                      manuallyEdited: block.manuallyEdited, deleted: block.deletedFrom != nil, locked: transcribing)
         }
     }
 

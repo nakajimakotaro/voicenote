@@ -29,6 +29,8 @@ extension BlockStatus {
 /// タップでその位置を知らせ、再生位置のバーと選択中のブロックの端はドラッグで動かせる
 struct RowTimelineView: View {
     static let height: CGFloat = 52
+    static let rowSpacing: CGFloat = 6
+    static let playheadSpace = "overviewRows"
 
     let row: Int
     let rowMs: Int
@@ -37,6 +39,7 @@ struct RowTimelineView: View {
     let peaks: [UInt8]
     let regions: [RowPiece]
     let blocks: [BlockPiece]
+    let removed: [RowPiece]
     let selectedId: UUID?
     let player: PlayerModel
     var onTap: (Int) -> Void
@@ -57,15 +60,14 @@ struct RowTimelineView: View {
                     canvas
                         .contentShape(Rectangle())
                         .onTapGesture { location in onTap(ms(atX: location.x, width: geo.size.width)) }
+                    handles(width: geo.size.width)
                     RowPlayhead(
                         player: player,
                         rowStartMs: rowStartMs,
                         rowMs: rowMs,
                         totalMs: totalMs,
-                        width: geo.size.width,
-                        spaceName: spaceName
+                        rowFrame: geo.frame(in: .named(Self.playheadSpace))
                     )
-                    handles(width: geo.size.width)
                 }
                 .coordinateSpace(.named(spaceName))
             }
@@ -82,7 +84,7 @@ struct RowTimelineView: View {
 
     private var canvas: some View {
         let rowStartMs = rowStartMs, rowMs = rowMs, totalMs = totalMs
-        let peaks = peaks, regions = regions, blocks = blocks, selectedId = selectedId
+        let peaks = peaks, regions = regions, blocks = blocks, removed = removed, selectedId = selectedId
         return Canvas { ctx, size in
             let w = size.width, h = size.height
             func x(_ ms: Int) -> CGFloat { CGFloat(ms - rowStartMs) / CGFloat(rowMs) * w }
@@ -92,22 +94,22 @@ struct RowTimelineView: View {
 
             for bp in blocks {
                 let rect = CGRect(x: x(bp.piece.startMs), y: 0, width: max(1, x(bp.piece.endMs) - x(bp.piece.startMs)), height: h)
-                if bp.item.status == .excluded {
-                    // 背景と同じ灰色系なので、斜線で除外とわかるようにする
-                    ctx.fill(Path(rect), with: .color(.gray.opacity(0.18)))
-                    var hatch = Path()
-                    var hx = rect.minX - h
-                    while hx < rect.maxX {
-                        hatch.move(to: CGPoint(x: hx, y: h))
-                        hatch.addLine(to: CGPoint(x: hx + h, y: 0))
-                        hx += 6
-                    }
-                    ctx.drawLayer { layer in
-                        layer.clip(to: Path(rect))
-                        layer.stroke(hatch, with: .color(.gray.opacity(0.45)), lineWidth: 1)
-                    }
-                } else {
-                    ctx.fill(Path(rect), with: .color(bp.item.status.color.opacity(0.28)))
+                ctx.fill(Path(rect), with: .color(bp.item.status.color.opacity(0.28)))
+            }
+
+            for piece in removed {
+                let rect = CGRect(x: x(piece.startMs), y: 0, width: max(1, x(piece.endMs) - x(piece.startMs)), height: h)
+                ctx.fill(Path(rect), with: .color(.gray.opacity(0.24)))
+                var hatch = Path()
+                var lineX = rect.minX - h
+                while lineX < rect.maxX {
+                    hatch.move(to: CGPoint(x: lineX, y: h))
+                    hatch.addLine(to: CGPoint(x: lineX + h, y: 0))
+                    lineX += 6
+                }
+                ctx.drawLayer { layer in
+                    layer.clip(to: Path(rect))
+                    layer.stroke(hatch, with: .color(.gray.opacity(0.55)), lineWidth: 1)
                 }
             }
 
@@ -183,14 +185,15 @@ private struct RowPlayhead: View {
     let rowStartMs: Int
     let rowMs: Int
     let totalMs: Int
-    let width: CGFloat
-    let spaceName: String
+    let rowFrame: CGRect
+    private var width: CGFloat { rowFrame.width }
 
     @GestureState private var dragging = false
 
     var body: some View {
         let ms = player.positionMs
-        let inRow = ms >= rowStartMs && ms < rowStartMs + rowMs
+        let end = min(totalMs, rowStartMs + rowMs)
+        let inRow = ms >= rowStartMs && (ms < end || (ms == totalMs && end == totalMs))
         let visible = (player.isPlaying || player.hasPosition || ms > 0) && inRow
         ZStack(alignment: .topLeading) {
             if visible || dragging {
@@ -203,15 +206,20 @@ private struct RowPlayhead: View {
                         .fill(.red)
                         .frame(width: dragging ? 10 : 8, height: dragging ? 10 : 8)
                 }
-                .frame(width: 36, height: RowTimelineView.height)
+                .frame(width: 32, height: 18, alignment: .top)
+                .clipped()
                 .contentShape(Rectangle())
                 .highPriorityGesture(
-                    DragGesture(minimumDistance: 0, coordinateSpace: .named(spaceName))
+                    DragGesture(minimumDistance: 0, coordinateSpace: .named(RowTimelineView.playheadSpace))
                         .updating($dragging) { _, state, _ in state = true }
-                        .onChanged { player.scrub(to: clampedMs(atX: $0.location.x), ended: false) }
-                        .onEnded { player.scrub(to: clampedMs(atX: $0.location.x), ended: true) }
+                        .onChanged { player.scrub(to: position(at: $0.location), ended: false) }
+                        .onEnded { player.scrub(to: position(at: $0.location), ended: true) }
                 )
-                .position(x: x, y: RowTimelineView.height / 2)
+                .position(x: x, y: 9)
+                .overlay(alignment: .topLeading) {
+                    Rectangle().fill(.red).frame(width: 2, height: RowTimelineView.height)
+                        .offset(x: x - 1).allowsHitTesting(false)
+                }
                 .accessibilityLabel("再生位置")
             }
         }
@@ -220,11 +228,12 @@ private struct RowPlayhead: View {
         }
     }
 
-    /// この行の範囲に収めた時刻。行の右端で次の行へ飛び出してジェスチャーが途切れないようにする
-    private func clampedMs(atX x: CGFloat) -> Int {
-        let ratio = min(max(0, x / max(1, width)), 1)
-        let raw = rowStartMs + Int(ratio * CGFloat(rowMs))
-        let upper = max(rowStartMs, min(totalMs, rowStartMs + rowMs - 1))
-        return min(max(rowStartMs, raw), upper)
+    private func position(at location: CGPoint) -> Int {
+        let stride = RowTimelineView.height + RowTimelineView.rowSpacing
+        let offset = Int(floor((location.y - rowFrame.minY) / stride))
+        let lastRow = max(0, totalMs - 1) / rowMs
+        let targetRow = min(lastRow, max(0, rowStartMs / rowMs + offset))
+        let fraction = min(1, max(0, (location.x - rowFrame.minX) / max(1, width)))
+        return min(totalMs, targetRow * rowMs + Int(fraction * CGFloat(rowMs)))
     }
 }

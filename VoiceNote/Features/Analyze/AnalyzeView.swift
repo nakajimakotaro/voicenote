@@ -5,6 +5,7 @@ import SwiftUI
 /// 解析の進捗と結果。解析が終わっていなければ順番待ちに入れる（前回の続きから再開する）
 struct AnalyzeView: View {
     @Environment(AnalysisService.self) private var analysis
+    @Environment(\.modelContext) private var modelContext
     let recording: Recording
     @State private var summary: RegionSummary?
 
@@ -12,6 +13,13 @@ struct AnalyzeView: View {
         VStack(spacing: 24) {
             switch recording.analysisState {
             case .pending, .running:
+                if recording.needsSilenceChoice == true {
+                    SilenceChoiceView { remove in
+                        recording.silenceDeletionRequested = remove
+                        recording.needsSilenceChoice = false
+                        EditPersistence.shared.save(modelContext)
+                    }
+                }
                 progressSection
             case .error:
                 ContentUnavailableView {
@@ -28,6 +36,14 @@ struct AnalyzeView: View {
         }
         .padding()
         .frame(maxHeight: .infinity, alignment: .top)
+        .alert("選択を保存できませんでした", isPresented: Binding(
+            get: { EditPersistence.shared.errorMessage != nil },
+            set: { if !$0 { EditPersistence.shared.errorMessage = nil } }
+        )) {
+            Button("閉じる") { EditPersistence.shared.errorMessage = nil }
+        } message: {
+            Text(EditPersistence.shared.errorMessage ?? "")
+        }
         .navigationTitle(recording.name)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -84,5 +100,19 @@ private struct RegionSummary {
     init(regions: [TimeRange]) {
         count = regions.count
         speechMs = regions.map(\.durationMs).reduce(0, +)
+    }
+}
+
+struct SilenceChoiceView: View {
+    let choose: (Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("無音部分を削除しますか？").font(.headline)
+            HStack {
+                Button("はい") { choose(true) }.buttonStyle(.borderedProminent)
+                Button("いいえ") { choose(false) }.buttonStyle(.bordered)
+            }
+        }
     }
 }

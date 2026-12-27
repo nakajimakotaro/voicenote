@@ -130,3 +130,32 @@ struct EditHistoryTests {
         #expect(history.undo() == 2)
     }
 }
+
+@Test func editedSeekWithNonzeroBlockStartAndOverlappingDeletes() {
+    let block = TimeRange(startMs: 20_000, endMs: 50_000)
+    let cuts = normalizeCuts(block: block, cuts: [
+        TimeRange(startMs: 19_000, endMs: 22_000),
+        TimeRange(startMs: 30_000, endMs: 32_000),
+        TimeRange(startMs: 31_000, endMs: 33_000),
+        TimeRange(startMs: 49_000, endMs: 51_000)
+    ])
+    #expect(sourcePosition(forEditedMs: -5, block: block, cuts: cuts) == 22_000)
+    #expect(sourcePosition(forEditedMs: 8_000, block: block, cuts: cuts) == 33_000)
+    #expect(sourcePosition(forEditedMs: 100_000, block: block, cuts: cuts) == 50_000)
+    for ms in stride(from: 0, through: 24_000, by: 25) {
+        let source = sourcePosition(forEditedMs: ms, block: block, cuts: cuts)
+        #expect(toEditedMs(source, cuts: cuts) - block.startMs == ms)
+    }
+}
+
+@Test func trimmingSplitChildrenPreservesUnrelatedGapsAndRestoredBlocks() {
+    func r(_ a: Int, _ b: Int) -> TimeRange { TimeRange(startMs: a, endMs: b) }
+    let originals = [r(100, 400), r(100, 400), r(200, 300)]
+    let children = [r(110, 190), r(220, 350), r(360, 410)]
+    let trimmed = trimmedGaps(originals: originals, occupied: children, recording: r(0, 1000))
+    #expect(trimmed == [r(100, 110), r(190, 220), r(350, 360)])
+    let silence = [r(185, 215)]
+    let all = normalizeCuts(block: r(0, 1000), cuts: trimmed + silence)
+    #expect(all == [r(100, 110), r(185, 220), r(350, 360)])
+    #expect(keepRanges(block: r(180, 225), cuts: all) == [r(180, 185), r(220, 225)])
+}
